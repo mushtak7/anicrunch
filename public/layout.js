@@ -1,5 +1,7 @@
 // Define global API_BASE in a single shared location
-window.API_BASE = (location.hostname === "localhost" || location.hostname === "127.0.0.1" || location.hostname === "") ? "" : "https://anicrunch-backend.onrender.com";
+// Use the same-origin /api proxy on Vercel and the local Express server.
+// An explicit override remains available for other hosting configurations.
+window.API_BASE = typeof window.API_BASE === "string" ? window.API_BASE : "";
 
 // Auto-inject api-client.js if safeJikanFetch is missing
 if (typeof window.safeJikanFetch !== 'function' && !document.querySelector('script[src*="api-client.js"]')) {

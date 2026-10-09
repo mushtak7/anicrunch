@@ -610,7 +610,7 @@
   }
 
   function getCacheKey(url) {
-    return `anicrunch_cache_${url}`;
+    return `anicrunch_cache_v2_${url}`;
   }
 
   function getFromCache(url) {
@@ -907,18 +907,6 @@
       return normalizeResponse(cached.data);
     }
 
-    // 2. Fast check: Curated Single-Item Fallback dataset (Instant 0ms resolution)
-    const animeIdMatch = url.match(/\/anime\/(\d+)(?:\/|$|\?)/);
-    if (animeIdMatch && !url.includes('/characters') && !url.includes('/recommendations') && !url.includes('/streaming') && !url.includes('/episodes')) {
-      const targetId = parseInt(animeIdMatch[1], 10);
-      const match = FALLBACK_ANIME_CATALOG.find(a => a.mal_id === targetId);
-      if (match) {
-        const formatted = { data: match, isFallback: false };
-        saveToCache(url, formatted);
-        return normalizeResponse(formatted);
-      }
-    }
-
     // 3. Request Deduplication: return existing in-flight promise if URL matches
     if (inflightRequests.has(url)) {
       return inflightRequests.get(url);
@@ -932,15 +920,15 @@
         const proxyUrl = apiBase ? `${apiBase}/api/jikan/${jikanPath}` : `${window.location.origin}/api/jikan/${jikanPath}`;
 
         let proxySucceeded = false;
-        if (apiBase || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') {
+        {
           try {
             const proxyResponse = await throttledFetchLane(
-              () => fetchWithRetry(proxyUrl, { ...options, timeout: 5000 }, 1),
+              () => fetchWithRetry(proxyUrl, { ...options, timeout: 12000 }, 1),
               priority
             );
             if (proxyResponse && proxyResponse.ok) {
               const json = await proxyResponse.json();
-              if (json && json.data && (Array.isArray(json.data) ? json.data.length > 0 : true)) {
+              if (json && !json.isFallback && json.data && (Array.isArray(json.data) ? json.data.length > 0 : true)) {
                 const formatted = {
                   data: json.data,
                   pagination: json.pagination || { has_next_page: false }

@@ -1,6 +1,7 @@
 require("dotenv").config();
 
 const express = require("express");
+const { fetchUpstream } = require("./lib/upstream");
 const path = require("path");
 const session = require("express-session");
 const bcrypt = require("bcryptjs");
@@ -181,45 +182,29 @@ const JIKAN_STALE_TTL = 6 * 60 * 60 * 1000; // Serve stale data for up to 6 hour
 
 let serverJikanQueue = Promise.resolve();
 
-async function fetchJikanWithRetry(url, retries = 3) {
-  return new Promise((resolve, reject) => {
-    serverJikanQueue = serverJikanQueue.catch(() => {}).then(async () => {
-      await new Promise(r => setTimeout(r, 360)); // Minimum 360ms gap between server requests to Jikan
-
-      let lastError = null;
-      for (let attempt = 0; attempt < retries; attempt++) {
-        try {
-          const controller = new AbortController();
-          const timeout = setTimeout(() => controller.abort(), 8000);
-          const response = await fetch(url, {
-            signal: controller.signal,
-            headers: { "Accept": "application/json" }
-          });
-          clearTimeout(timeout);
-
-          if (response.status === 429 || response.status === 503 || response.status === 504) {
-            const backoff = Math.pow(2, attempt) * 1000 + Math.random() * 500;
-            console.warn(`[Jikan Proxy] Status ${response.status} for ${url}, retrying in ${Math.round(backoff)}ms (${attempt + 1}/${retries})`);
-            await new Promise(r => setTimeout(r, backoff));
-            continue;
-          }
-
-          if (!response.ok) {
-            throw new Error(`HTTP ${response.status}`);
-          }
-
-          const data = await response.json();
-          return resolve(data);
-        } catch (err) {
-          lastError = err;
-          if (attempt < retries - 1) {
-            await new Promise(r => setTimeout(r, 1000 * (attempt + 1)));
-          }
-        }
+async function fetchJikanWithRetry(url, retries = 2) {
+  let lastError = null;
+  for (let attempt = 0; attempt < retries; attempt++) {
+    // Space request starts, rather than locking the queue until an upstream
+    // response arrives. One slow request must not block all catalog sections.
+    serverJikanQueue = serverJikanQueue.catch(() => {}).then(
+      () => new Promise(resolve => setTimeout(resolve, 360))
+    );
+    await serverJikanQueue;
+    try {
+      const response = await fetchUpstream(url, {
+        signal: AbortSignal.timeout(4000)
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return await response.json();
+    } catch (err) {
+      lastError = err;
+      if (attempt < retries - 1) {
+        await new Promise(resolve => setTimeout(resolve, 1000 * (attempt + 1)));
       }
-      reject(lastError || new Error("All retries failed"));
-    });
-  });
+    }
+  }
+  throw lastError || new Error("All retries failed");
 }
 
 app.get("/api/jikan/*", async (req, res) => {
@@ -251,7 +236,7 @@ app.get("/api/jikan/*", async (req, res) => {
 
   // No cache or expired — fetch fresh
   try {
-    const json = await fetchJikanWithRetry(jikanUrl, 3);
+    const json = await fetchJikanWithRetry(jikanUrl, 2);
     if (json && json.data && Array.isArray(json.data) && json.data.length > 0) {
       jikanCache.set(cacheKey, { data: json, timestamp: now });
     }
@@ -663,8 +648,6 @@ async function initDB() {
     console.error("Database migration error:", err);
   }
 }
-initDB();
-
 // Temporary health check to debug production DB issues
 app.get("/api/health", async (req, res) => {
   try {
@@ -1119,7 +1102,7 @@ async function getAnimeThemesSlugByMalId(malId) {
   
   try {
     const url = `https://api.animethemes.moe/resource?filter[site]=MyAnimeList&filter[external_id]=${malId}&include=anime`;
-    const res = await fetch(url, {
+    const res = await fetchUpstream(url, {
       headers: { "User-Agent": "AniCrunch/2.0 (Anime Music Player; contact@anicrunch.page)" }
     });
     if (!res.ok) return null;
@@ -1173,7 +1156,7 @@ async function getAnimeThemesBySlug(slug) {
   
   try {
     const url = `https://api.animethemes.moe/anime/${encodeURIComponent(slug)}?include=animethemes.song.artists,animethemes.animethemeentries.videos.audio,images`;
-    const res = await fetch(url, {
+    const res = await fetchUpstream(url, {
       headers: { "User-Agent": "AniCrunch/2.0 (Anime Music Player; contact@anicrunch.page)" }
     });
     if (!res.ok) return null;
@@ -1248,7 +1231,7 @@ async function searchItunesTrack(songTitle, artistName = "") {
   
   try {
     const term = encodeURIComponent(`${cleanTitle} ${cleanArtist}`.trim());
-    const res = await fetch(`https://itunes.apple.com/search?term=${term}&media=music&entity=song&limit=10`);
+    const res = await fetchUpstream(`https://itunes.apple.com/search?term=${term}&media=music&entity=song&limit=10`);
     if (!res.ok) return null;
     const json = await res.json();
     const results = json.results || [];
@@ -1338,7 +1321,7 @@ app.get("/api/media", (req, res) => {
     const proxyReq = client.request(options, (proxyRes) => {
       // Handle redirect
       if (proxyRes.statusCode >= 300 && proxyRes.statusCode < 400 && proxyRes.headers.location) {
-        return res.redirect(302, `/api/media?u=${encodeURIComponent(proxyRes.headers.location)}`);
+        return res.redirect(302, `/api/media?u=${encodeURIComponent(new URL(proxyRes.headers.location, targetUrl).href)}`);
       }
       
       const responseHeaders = {
@@ -1364,7 +1347,7 @@ app.get("/api/media", (req, res) => {
       }
     });
     
-    req.on("close", () => {
+    res.on("close", () => {
       proxyReq.destroy();
     });
     
@@ -1419,7 +1402,7 @@ app.get("/api/stream", (req, res) => {
       if (!res.headersSent) res.status(502).send("Stream error");
     });
     
-    req.on("close", () => proxyReq.destroy());
+    res.on("close", () => proxyReq.destroy());
     proxyReq.end();
   } catch (err) {
     res.status(400).send("Invalid stream URL");
@@ -1443,20 +1426,24 @@ app.get("/api/music/themes/:identifier", async (req, res) => {
     let animeData = null;
     let atCatalog = null;
 
-    // A. If numeric MAL ID, fetch Jikan info + map to AnimeThemes slug
+    // Metadata is optional: a Jikan outage must not stop AnimeThemes playback.
+    let metadataPromise = Promise.resolve(null);
     if (malId) {
       const jikanCached = getMemCache(musicCache.jikan, `anime_${malId}`);
       if (jikanCached) {
-        animeData = jikanCached;
+        metadataPromise = Promise.resolve(jikanCached);
       } else {
-        const jikanRes = await fetch(`https://api.jikan.moe/v4/anime/${malId}/full`, {
+        metadataPromise = fetchUpstream(`https://api.jikan.moe/v4/anime/${malId}/full`, {
           headers: { "User-Agent": "AniCrunch/2.0 (Theme Resolver; contact@anicrunch.page)" }
+        }).then(async response => {
+          if (!response.ok) return null;
+          const json = await response.json();
+          if (json.data) setMemCache(musicCache.jikan, `anime_${malId}`, json.data, 3600);
+          return json.data || null;
+        }).catch(err => {
+          console.warn(`Anime metadata unavailable for ${malId}:`, err.message);
+          return null;
         });
-        if (jikanRes.ok) {
-          const jikanJson = await jikanRes.json();
-          animeData = jikanJson.data;
-          if (animeData) setMemCache(musicCache.jikan, `anime_${malId}`, animeData, 3600);
-        }
       }
       atSlug = await getAnimeThemesSlugByMalId(malId);
     }
@@ -1465,6 +1452,8 @@ app.get("/api/music/themes/:identifier", async (req, res) => {
     if (atSlug) {
       atCatalog = await getAnimeThemesBySlug(atSlug);
     }
+
+    animeData = await metadataPromise;
 
     // If we only have slug and no Jikan data, build fallback anime info from AnimeThemes catalog
     if (!animeData && atCatalog) {
@@ -1638,7 +1627,7 @@ app.get("/api/music/search", async (req, res) => {
 
   try {
     // 1. AnimeThemes Direct Theme Search (Finds exact OP/ED tracks)
-    const atThemePromise = fetch(`https://api.animethemes.moe/animetheme?q=${encodeURIComponent(cleanQ)}&include=song.artists,anime.images,animethemeentries.videos.audio&page[size]=12`, { headers: atHeaders })
+    const atThemePromise = fetchUpstream(`https://api.animethemes.moe/animetheme?q=${encodeURIComponent(cleanQ)}&include=song.artists,anime.images,animethemeentries.videos.audio&page[size]=12`, { headers: atHeaders })
       .then(r => r.ok ? r.json() : { animethemes: [] })
       .then(j => (j.animethemes || []).map(at => {
         const bestEntry = at.animethemeentries?.[0];
@@ -1662,7 +1651,7 @@ app.get("/api/music/search", async (req, res) => {
       .catch(() => []);
 
     // 2. AnimeThemes Direct Anime Search
-    const atAnimePromise = fetch(`https://api.animethemes.moe/anime?q=${encodeURIComponent(cleanQ)}&include=images,resources&fields[anime]=id,name,slug,year,season&page[size]=10`, { headers: atHeaders })
+    const atAnimePromise = fetchUpstream(`https://api.animethemes.moe/anime?q=${encodeURIComponent(cleanQ)}&include=images,resources&fields[anime]=id,name,slug,year,season&page[size]=10`, { headers: atHeaders })
       .then(r => r.ok ? r.json() : { anime: [] })
       .then(j => (j.anime || []).map(a => {
         const art = a.images?.find(i => i.facet === 'Large Cover' || i.facet === 'Small Cover') || a.images?.[0];
@@ -1678,7 +1667,7 @@ app.get("/api/music/search", async (req, res) => {
       .catch(() => []);
 
     // 3. Jikan Anime Search
-    const jikanPromise = fetch(`https://api.jikan.moe/v4/anime?q=${encodeURIComponent(cleanQ)}&limit=10&sfw=true`, {
+    const jikanPromise = fetchUpstream(`https://api.jikan.moe/v4/anime?q=${encodeURIComponent(cleanQ)}&limit=10&sfw=true`, {
       headers: { "User-Agent": "AniCrunch/2.0 (Anime Search; contact@anicrunch.page)" }
     })
       .then(r => r.ok ? r.json() : { data: [] })
@@ -1740,7 +1729,7 @@ async function searchItunesTracks(query, limit = 6) {
   if (!query || !query.trim()) return [];
   try {
     const term = encodeURIComponent(query.trim());
-    const res = await fetch(`https://itunes.apple.com/search?term=${term}&media=music&entity=song&limit=${limit}`);
+    const res = await fetchUpstream(`https://itunes.apple.com/search?term=${term}&media=music&entity=song&limit=${limit}`);
     if (!res.ok) return [];
     const json = await res.json();
     const results = json.results || [];
@@ -1833,11 +1822,11 @@ app.get("/api/music/discovery", async (req, res) => {
       headers: { "User-Agent": "AniCrunch/2.0 (Anime Music Discovery; contact@anicrunch.page)" }
     };
     
-    const topPromise = fetch("https://api.jikan.moe/v4/top/anime?filter=bypopularity&limit=18", fetchOptions)
+    const topPromise = fetchUpstream("https://api.jikan.moe/v4/top/anime?filter=bypopularity&limit=18", fetchOptions)
       .then(r => r.ok ? r.json() : { data: [] })
       .catch(() => ({ data: [] }));
       
-    const seasonalPromise = fetch("https://api.jikan.moe/v4/seasons/now?limit=18", fetchOptions)
+    const seasonalPromise = fetchUpstream("https://api.jikan.moe/v4/seasons/now?limit=18", fetchOptions)
       .then(r => r.ok ? r.json() : { data: [] })
       .catch(() => ({ data: [] }));
 
@@ -2064,7 +2053,7 @@ app.get("/api/search", async (req, res) => {
   
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const response = await fetch(searchUrl);
+      const response = await fetchUpstream(searchUrl);
       if (response.status === 429 || response.status === 503 || response.status === 504) {
         await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
         continue;
@@ -2096,6 +2085,11 @@ app.get("/api/search", async (req, res) => {
 /* =====================
    START SERVER
 ===================== */
-app.listen(PORT, () => {
-  console.log(`anicrunch backend running on port ${PORT}`);
-});
+if (require.main === module) {
+  initDB();
+  app.listen(PORT, () => {
+    console.log(`anicrunch backend running on port ${PORT}`);
+  });
+}
+
+module.exports = app;
