@@ -1090,7 +1090,7 @@ window.handleImageError = function(img) {
       if (rawUrl.startsWith("/music/") || rawUrl.startsWith("/api/")) {
         return rawUrl.startsWith("http") ? rawUrl : (window.API_BASE + rawUrl);
       }
-      if (source === "animethemes" || rawUrl.includes("animethemes.moe")) {
+      if (source === "animethemes" || source === "themesmoe" || source === "openingsmoe" || rawUrl.includes("animethemes.moe") || rawUrl.includes("openings.moe")) {
         return `${window.API_BASE}/api/media?u=${encodeURIComponent(rawUrl)}`;
       }
       if (source === "itunes" || rawUrl.includes("apple.com") || rawUrl.includes("mzstatic.com")) {
@@ -1248,7 +1248,7 @@ window.handleImageError = function(img) {
         if (currentTrack.videoUrl) {
           const curTime = mediaEl.currentTime;
           const wasPlaying = !mediaEl.paused;
-          const videoProxyUrl = window.proxyMediaUrl(currentTrack.videoUrl, "animethemes");
+          const videoProxyUrl = window.proxyMediaUrl(currentTrack.videoUrl, currentTrack.source || "animethemes");
           const videoAbsUrl = resolveAbsoluteUrl(videoProxyUrl);
 
           if (mediaEl.src !== videoAbsUrl) {

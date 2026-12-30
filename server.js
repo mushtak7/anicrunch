@@ -1364,6 +1364,10 @@ const musicCache = {
   jikan: new Map(),          // TTL: 60 mins
   atSlug: new Map(),         // TTL: 24 hours
   atCatalog: new Map(),      // TTL: 12 hours
+  themesMoe: new Map(),      // TTL: 12 hours
+  openingsByTitle: new Map(),// TTL: 12 hours
+  openingsList: null,        // TTL: 12 hours
+  openingsListExpires: 0,
   itunes: new Map(),         // TTL: 24 hours
   discovery: null,           // TTL: 30 mins
   discoveryExpires: 0,
@@ -1392,6 +1396,7 @@ const ALLOWED_MEDIA_DOMAINS = [
   "v.animethemes.moe",
   "a.animethemes.moe",
   "staging.animethemes.moe",
+  "openings.moe",
   "audio-ssl.itunes.apple.com",
   "itunes.apple.com",
   "mzstatic.com"
@@ -1613,6 +1618,165 @@ async function getAnimeThemesBySlug(slug) {
     console.error(`Error fetching AnimeThemes catalog for ${slug}:`, err.message);
   }
   return null;
+}
+
+// 3b. themes.moe Fallback Catalog (serves working v.animethemes.moe .webm URLs per MAL ID)
+async function getThemesMoeByMalId(malId) {
+  const key = String(malId);
+  const cached = getMemCache(musicCache.themesMoe, key);
+  if (cached) return cached;
+
+  try {
+    const res = await fetchUpstream(`https://themes.moe/api/themes/${encodeURIComponent(key)}`);
+    if (!res.ok) return null;
+    const json = await res.json();
+    const anime = Array.isArray(json) ? json[0] : null;
+    const rawThemes = anime?.themes || [];
+    if (rawThemes.length === 0) return null;
+
+    // Deduplicate variants like OP1v2/OP1v3, keeping the highest-priority/best-quality mirror per base label
+    const byBaseLabel = new Map();
+    for (const item of rawThemes) {
+      const mirrorUrl = item?.mirror?.mirrorURL;
+      if (!mirrorUrl || !isDomainAllowed(mirrorUrl)) continue;
+      const rawLabel = (item.themeType || "OP1").trim();
+      const baseLabel = rawLabel.replace(/v\d+$/i, "") || rawLabel;
+      const isVariant = baseLabel !== rawLabel;
+      const priority = Number(item.mirror?.priority || 0);
+      const is1080 = /1080/.test(mirrorUrl);
+      const isNC = /NC(BD|DVD)?/i.test(mirrorUrl);
+      const score = priority * 10 + (isVariant ? 0 : 5) + (is1080 ? 3 : 0) + (isNC ? 2 : 0);
+
+      const existing = byBaseLabel.get(baseLabel.toLowerCase());
+      if (!existing || score > existing.score) {
+        byBaseLabel.set(baseLabel.toLowerCase(), {
+          score,
+          baseLabel,
+          type: baseLabel.toUpperCase().startsWith("ED") ? "ED" : "OP",
+          title: (item.themeName || baseLabel).trim(),
+          url: mirrorUrl,
+          resolution: is1080 ? "1080p" : (/720/.test(mirrorUrl) ? "720p" : "HD"),
+          isCreditless: isNC
+        });
+      }
+    }
+
+    const tracks = Array.from(byBaseLabel.values()).map(t => ({
+      key: `tm:${key}:${t.baseLabel}`,
+      malId: Number(malId),
+      animeSlug: null,
+      animeTitle: anime.name || "Anime Theme",
+      title: t.title,
+      artist: "",
+      themeType: t.type,
+      themeLabel: t.baseLabel,
+      audioUrl: t.url,
+      videoUrl: t.url,
+      resolution: t.resolution,
+      isCreditless: t.isCreditless,
+      source: "themesmoe"
+    }));
+
+    if (tracks.length === 0) return null;
+    const result = { name: anime.name || "", year: anime.year || null, season: anime.season || "", tracks };
+    setMemCache(musicCache.themesMoe, key, result, 43200); // 12h
+    return result;
+  } catch (err) {
+    console.warn(`themes.moe lookup unavailable for MAL ID ${malId}:`, err.message);
+    return null;
+  }
+}
+
+// 3c. openings.moe Secondary OP/ED Fallback (2,900+ entries matched by title)
+function normalizeMatchTitle(str) {
+  return (str || "").toLowerCase().replace(/[^a-z0-9\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/g, "");
+}
+
+async function getOpeningsMoeCatalog() {
+  if (musicCache.openingsList && musicCache.openingsListExpires > Date.now()) {
+    return musicCache.openingsList;
+  }
+  try {
+    const res = await fetchUpstream("https://openings.moe/api/list.php");
+    if (!res.ok) return [];
+    const list = await res.json();
+    if (!Array.isArray(list) || list.length === 0) return [];
+    musicCache.openingsList = list;
+    musicCache.openingsListExpires = Date.now() + 12 * 3600 * 1000;
+    return list;
+  } catch (err) {
+    console.warn("openings.moe list unavailable:", err.message);
+    return [];
+  }
+}
+
+async function getOpeningsMoeByTitles(titles) {
+  const cleanTitles = [...new Set((titles || []).map(normalizeMatchTitle).filter(t => t.length >= 3))];
+  if (cleanTitles.length === 0) return [];
+  const cacheKey = cleanTitles[0];
+  const cached = getMemCache(musicCache.openingsByTitle, cacheKey);
+  if (cached) return cached;
+
+  const list = await getOpeningsMoeCatalog();
+  if (list.length === 0) return [];
+
+  let matches = list.filter(entry => {
+    const src = normalizeMatchTitle(entry.source);
+    return src && cleanTitles.includes(src);
+  });
+  if (matches.length === 0) {
+    matches = list.filter(entry => {
+      const src = normalizeMatchTitle(entry.source);
+      return src.length >= 6 && cleanTitles.some(t => t.length >= 6 && (src.includes(t) || t.includes(src)));
+    });
+  }
+  if (matches.length === 0) {
+    setMemCache(musicCache.openingsByTitle, cacheKey, [], 3600);
+    return [];
+  }
+
+  const sampled = matches.slice(0, 8);
+  const details = await Promise.allSettled(
+    sampled.map(async (entry) => {
+      const res = await fetchUpstream(`https://openings.moe/api/details.php?uid=${encodeURIComponent(entry.uid)}`);
+      if (!res.ok) return null;
+      const json = await res.json();
+      const d = json?.data;
+      if (!d || !d.file) return null;
+      const mimes = Array.isArray(d.mime) ? d.mime : [];
+      const ext = mimes.some(m => m.includes("webm")) || mimes.length === 0 ? "webm" : "mp4";
+      const pathSeg = encodeURIComponent(d.path || "video");
+      const fileSeg = encodeURIComponent(d.file);
+      const videoUrl = `https://openings.moe/${pathSeg}/${fileSeg}.${ext}`;
+      if (!isDomainAllowed(videoUrl)) return null;
+      const isED = d.type === "ED" || /^Ending/i.test(d.uid || "");
+      const numMatch = (d.title || d.uid || "").match(/(\d+)/);
+      const label = `${isED ? "ED" : "OP"}${numMatch ? numMatch[1] : "1"}`;
+      return {
+        key: `om:${d.uid || entry.uid}`,
+        animeSlug: null,
+        animeTitle: d.source || entry.source || "Anime Theme",
+        title: d.song?.title || entry.song?.title || label,
+        artist: d.song?.artist || entry.song?.artist || "",
+        themeType: isED ? "ED" : "OP",
+        themeLabel: label,
+        audioUrl: videoUrl,
+        videoUrl,
+        resolution: "HD",
+        isCreditless: /NC/i.test(d.file),
+        source: "openingsmoe"
+      };
+    })
+  );
+
+  const tracks = details
+    .filter(r => r.status === "fulfilled" && r.value)
+    .map(r => r.value);
+
+  if (tracks.length > 0) {
+    setMemCache(musicCache.openingsByTitle, cacheKey, tracks, 43200); // 12h
+  }
+  return tracks;
 }
 
 // Bad-version filters shared across iTunes fallback searches
@@ -1993,7 +2157,14 @@ app.get("/api/media", (req, res) => {
   if (!targetUrl) {
     return res.status(400).send("Target URL 'u' parameter is required");
   }
-  proxyMediaStream(req, res, targetUrl, { "Referer": "https://animethemes.moe/" }, 0, true);
+  let referer = "https://animethemes.moe/";
+  try {
+    const host = new URL(targetUrl).hostname.toLowerCase();
+    if (host === "openings.moe" || host.endsWith(".openings.moe")) {
+      referer = "https://openings.moe/";
+    }
+  } catch (_) {}
+  proxyMediaStream(req, res, targetUrl, { "Referer": referer }, 0, true);
 });
 
 /* =====================
@@ -2076,9 +2247,26 @@ app.get("/api/music/themes/:identifier", async (req, res) => {
     const parsedJikanEDs = endings.map(s => parseThemeString(s, "ED")).filter(Boolean);
     const allParsedJikan = [...parsedJikanOPs, ...parsedJikanEDs];
 
-    // D. Merge AnimeThemes full tracks with Jikan list
+    // D. Merge AnimeThemes full tracks with fallbacks (themes.moe -> openings.moe -> Jikan pending -> iTunes)
     const finalTracks = [];
     const atTracks = atCatalog?.tracks || [];
+    const curatedForArtist = malId ? (CURATED_ANIME_THEMES[malId]?.themes || []) : [];
+
+    const enrichTrackArtist = (trackTitle, themeLabel, existingArtist) => {
+      if (existingArtist && existingArtist !== "Unknown Artist") return existingArtist;
+      const lowerTitle = (trackTitle || "").toLowerCase();
+      const lowerLabel = (themeLabel || "").toLowerCase();
+      const jikanMatch = allParsedJikan.find(j =>
+        j.themeLabel.toLowerCase() === lowerLabel ||
+        (lowerTitle && (j.title.toLowerCase().includes(lowerTitle) || lowerTitle.includes(j.title.toLowerCase())))
+      );
+      if (jikanMatch?.artist && jikanMatch.artist !== "Unknown Artist") return jikanMatch.artist;
+      const normTitle = normalizeMatchTitle(trackTitle);
+      const curatedMatch = normTitle ? curatedForArtist.find(c =>
+        normalizeMatchTitle(c.title) === normTitle
+      ) : null;
+      return curatedMatch?.artist || "";
+    };
 
     if (atTracks.length > 0) {
       atTracks.forEach(atTrack => {
@@ -2101,7 +2289,63 @@ app.get("/api/music/themes/:identifier", async (req, res) => {
       });
     }
 
-    // Add remaining Jikan entries
+    // Tier 2: themes.moe (full creditless OP/ED .webm via live v.animethemes.moe CDN)
+    if (finalTracks.length === 0 && malId) {
+      const tmCatalog = await getThemesMoeByMalId(malId);
+      if (tmCatalog && tmCatalog.tracks.length > 0) {
+        if (!animeData) {
+          animeData = {
+            title: tmCatalog.name,
+            title_english: tmCatalog.name,
+            images: {},
+            synopsis: "",
+            score: null,
+            episodes: null,
+            studios: [],
+            genres: [],
+            season: tmCatalog.season || "",
+            year: tmCatalog.year || null
+          };
+        }
+        const artwork = animeData?.images?.jpg?.large_image_url || animeData?.images?.jpg?.image_url || "/favicon.png";
+        for (const tmTrack of tmCatalog.tracks) {
+          const jikanMatch = allParsedJikan.find(j => j.themeLabel.toLowerCase() === tmTrack.themeLabel.toLowerCase());
+          finalTracks.push({
+            ...tmTrack,
+            animeTitle: animeData?.title || tmTrack.animeTitle,
+            animeEnglish: animeData?.title_english || "",
+            artist: enrichTrackArtist(tmTrack.title, tmTrack.themeLabel, tmTrack.artist),
+            episodes: jikanMatch?.episodes || "",
+            artwork
+          });
+        }
+      }
+    }
+
+    // Tier 3: openings.moe (secondary OP/ED .webm catalog matched by anime title)
+    if (finalTracks.length === 0) {
+      const candidateTitles = [
+        animeData?.title,
+        animeData?.title_english,
+        malId ? CURATED_ANIME_THEMES[malId]?.name : "",
+        !isNumeric ? identifier : ""
+      ].filter(Boolean);
+      const omTracks = await getOpeningsMoeByTitles(candidateTitles);
+      if (omTracks.length > 0) {
+        const artwork = animeData?.images?.jpg?.large_image_url || animeData?.images?.jpg?.image_url || "/favicon.png";
+        for (const omTrack of omTracks) {
+          finalTracks.push({
+            ...omTrack,
+            malId: malId || null,
+            animeTitle: animeData?.title || omTrack.animeTitle,
+            animeEnglish: animeData?.title_english || "",
+            artwork
+          });
+        }
+      }
+    }
+
+    // Add remaining Jikan entries (if Jikan returned metadata without playable media above)
     for (const jikanTheme of allParsedJikan) {
       const alreadyHas = finalTracks.some(t => t.themeLabel.toLowerCase() === jikanTheme.themeLabel.toLowerCase());
       if (!alreadyHas) {
@@ -2126,8 +2370,7 @@ app.get("/api/music/themes/:identifier", async (req, res) => {
       }
     }
 
-    // E. Fallback to iTunes official 30s previews when AnimeThemes is unavailable (e.g. HTTP 503)
-    // and Jikan metadata lacks OP/ED theme strings (e.g. when served via AniList fallback).
+    // Tier 4: Fallback to iTunes official 30s previews when all OP/ED catalogs returned empty
     if (finalTracks.length === 0) {
       const fallbackArtwork = animeData?.images?.jpg?.large_image_url || animeData?.images?.jpg?.image_url || "/favicon.png";
       const fallbackAnimeTitle = animeData?.title || atCatalog?.name || (malId && CURATED_ANIME_THEMES[malId]?.name) || "Anime Themes";
@@ -2251,6 +2494,28 @@ app.get("/api/music/match", async (req, res) => {
               }
             });
           }
+        }
+      }
+
+      const tmCatalog = await getThemesMoeByMalId(animeId);
+      if (tmCatalog && tmCatalog.tracks.length > 0) {
+        let match = null;
+        if (themeLabel) {
+          match = tmCatalog.tracks.find(t => t.themeLabel.toLowerCase() === themeLabel.toLowerCase() || t.themeLabel.toLowerCase().startsWith(themeLabel.toLowerCase()));
+        }
+        if (!match && songTitle) {
+          match = tmCatalog.tracks.find(t => t.title.toLowerCase().includes(songTitle.toLowerCase()) || songTitle.toLowerCase().includes(t.title.toLowerCase()));
+        }
+        if (match) {
+          return res.json({
+            success: true,
+            track: {
+              ...match,
+              animeId: Number(animeId),
+              animeTitle: animeTitle || tmCatalog.name,
+              artist: artist || match.artist
+            }
+          });
         }
       }
     }
@@ -2474,7 +2739,43 @@ app.get("/api/music/radio", async (req, res) => {
       }
     }
 
-    // Fallback to curated iTunes 30s previews when AnimeThemes returns no tracks (e.g. HTTP 503)
+    // Tier 2: Fallback to themes.moe (full creditless OP/ED .webm) when api.animethemes.moe returns no tracks
+    if (radioTracks.length === 0) {
+      const tmResults = await Promise.allSettled(
+        sampledIds.map(async (id) => {
+          const tmCatalog = await getThemesMoeByMalId(id);
+          if (!tmCatalog || tmCatalog.tracks.length === 0) return [];
+          const cachedMeta = getMemCache(musicCache.jikan, `anime_${id}`);
+          let artwork = cachedMeta?.images?.jpg?.large_image_url || cachedMeta?.images?.jpg?.image_url || "";
+          if (!artwork) {
+            const al = await fetchAniListFallback(`anime/${id}`, {}).catch(() => null);
+            if (al?.data) {
+              setMemCache(musicCache.jikan, `anime_${id}`, al.data, 3600);
+              artwork = al.data.images?.jpg?.large_image_url || al.data.images?.jpg?.image_url || "";
+            }
+          }
+          const curatedThemes = CURATED_ANIME_THEMES[id]?.themes || [];
+          return tmCatalog.tracks.slice(0, 2).map(t => {
+            const normTitle = normalizeMatchTitle(t.title);
+            const curatedMatch = normTitle ? curatedThemes.find(c => normalizeMatchTitle(c.title) === normTitle) : null;
+            return {
+              ...t,
+              malId: id,
+              artist: curatedMatch?.artist || t.artist || "",
+              artwork: artwork || "/favicon.png"
+            };
+          });
+        })
+      );
+
+      for (const r of tmResults) {
+        if (r.status === "fulfilled" && r.value.length > 0) {
+          radioTracks.push(...r.value);
+        }
+      }
+    }
+
+    // Tier 3: Fallback to curated iTunes 30s previews when both AnimeThemes and themes.moe return no tracks
     if (radioTracks.length === 0) {
       const poolEntries = Object.entries(CURATED_ANIME_THEMES)
         .filter(([, meta]) => meta.themes && meta.themes.length > 0)

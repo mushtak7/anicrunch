@@ -60,7 +60,7 @@ test('music themes remain playable when Jikan rejects the metadata request', asy
   } finally { global.fetch = nativeFetch; }
 });
 
-test('music themes and radio fall back to filtered iTunes previews when AnimeThemes returns 503', async () => {
+test('music themes and radio fall back to filtered iTunes previews when OP/ED catalogs are unavailable', async () => {
   global.fetch = async url => {
     if (url.includes('api.jikan.moe')) throw new Error('upstream unavailable');
     if (url.includes('graphql.anilist.co')) return json({data: {Media: {
@@ -69,6 +69,8 @@ test('music themes and radio fall back to filtered iTunes previews when AnimeThe
       studios: {nodes: [{name: 'MAPPA'}]}, genres: ['Action']
     }}});
     if (url.includes('api.animethemes.moe')) return new Response('Service Unavailable', {status: 503});
+    if (url.includes('themes.moe')) return new Response('Service Unavailable', {status: 503});
+    if (url.includes('openings.moe')) return new Response('Service Unavailable', {status: 503});
     if (url.includes('itunes.apple.com')) return json({results: [
       {trackName: 'Kaikai Kitan (Karaoke Version)', artistName: 'Karaoke Band', previewUrl: 'https://audio-ssl.itunes.apple.com/bad.m4a', artworkUrl100: 'https://is1-ssl.mzstatic.com/100x100bb.jpg', trackTimeMillis: 219000},
       {trackName: 'Kaikai Kitan', artistName: 'Eve', previewUrl: 'https://audio-ssl.itunes.apple.com/good.m4a', artworkUrl100: 'https://is1-ssl.mzstatic.com/100x100bb.jpg', trackTimeMillis: 219000}
@@ -88,6 +90,38 @@ test('music themes and radio fall back to filtered iTunes previews when AnimeThe
     const radio = await radioRes.json();
     assert.ok(radio.tracks.length > 0);
     assert.equal(radio.tracks[0].source, 'itunes');
+  } finally { global.fetch = nativeFetch; }
+});
+
+test('music themes fall back to deduplicated themes.moe mirrors when AnimeThemes returns 503', async () => {
+  global.fetch = async url => {
+    if (url.includes('api.jikan.moe')) throw new Error('upstream unavailable');
+    if (url.includes('graphql.anilist.co')) return json({data: {Media: {
+      idMal: 52991, title: {romaji: 'Sousou no Frieren', english: 'Frieren'},
+      coverImage: {large: 'https://s4.anilist.co/frieren.jpg'}, averageScore: 93, episodes: 28,
+      studios: {nodes: [{name: 'Madhouse'}]}, genres: ['Adventure']
+    }}});
+    if (url.includes('api.animethemes.moe')) return new Response('Service Unavailable', {status: 503});
+    if (url.includes('themes.moe/api/themes/52991')) return json([{
+      malID: 52991, name: 'Sousou no Frieren', year: 2023, season: 'fall',
+      themes: [
+        {themeType: 'OP1', themeName: 'Yuusha', mirror: {mirrorURL: 'https://v.animethemes.moe/SousouNoFrieren-OP1-NCBD1080.webm', priority: 9}},
+        {themeType: 'OP1v2', themeName: 'Yuusha', mirror: {mirrorURL: 'https://v.animethemes.moe/SousouNoFrieren-OP1v2-NCBD1080.webm', priority: 9}},
+        {themeType: 'OP2', themeName: 'Haru', mirror: {mirrorURL: 'https://v.animethemes.moe/SousouNoFrieren-OP2.webm', priority: 8}}
+      ]
+    }]);
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+  try {
+    const res = await nativeFetch(`${base}/api/music/themes/52991`);
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.tracks.length, 2);
+    assert.equal(data.tracks[0].source, 'themesmoe');
+    assert.equal(data.tracks[0].themeLabel, 'OP1');
+    assert.equal(data.tracks[0].artist, 'YOASOBI');
+    assert.equal(data.tracks[0].videoUrl, 'https://v.animethemes.moe/SousouNoFrieren-OP1-NCBD1080.webm');
+    assert.equal(data.tracks[1].themeLabel, 'OP2');
   } finally { global.fetch = nativeFetch; }
 });
 

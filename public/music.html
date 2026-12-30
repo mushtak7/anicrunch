@@ -1603,7 +1603,7 @@
   function updateHeroDisplay(track, anime, isPlaying = false) {
     if (!track) return;
     document.getElementById("heroSongTitle").textContent = track.title || "Theme Song";
-    document.getElementById("heroArtistName").textContent = `by ${track.artist || 'Unknown Artist'}`;
+    document.getElementById("heroArtistName").textContent = track.artist ? `by ${track.artist}` : "Official TV Size Theme";
     document.getElementById("heroAnimeName").textContent = anime?.title || track.animeTitle || "Anime";
     document.getElementById("heroThemeType").textContent = track.themeLabel || track.themeType || "Theme";
     document.getElementById("heroQualityTag").textContent = track.isCreditless
@@ -2109,7 +2109,7 @@
                 <span class="eq-bar"></span>
               </span>
             </div>
-            <div class="theme-artist-name">by ${escapeHtml(t.artist || 'Unknown Artist')} ${t.episodes ? `(${escapeHtml(t.episodes)})` : ''}</div>
+            <div class="theme-artist-name">${t.artist ? `by ${escapeHtml(t.artist)}` : 'Official TV Theme'} ${t.episodes ? `(${escapeHtml(t.episodes)})` : ''}</div>
             <div class="theme-badges-row">
               ${t.resolution ? `<span class="theme-qual-badge hd">${escapeHtml(t.resolution)}</span>` : ''}
               ${t.isCreditless ? `<span class="theme-qual-badge nc">Creditless</span>` : ''}
