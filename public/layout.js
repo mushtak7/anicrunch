@@ -1,10 +1,33 @@
 // Define global API_BASE in a single shared location
-window.API_BASE = (location.hostname === "localhost" || location.hostname === "127.0.0.1" || location.hostname === "") ? "" : "https://anicrunch-backend.onrender.com";
+// Use same-origin "" on HTTP/HTTPS so Vercel's /api/* rewrite keeps auth cookies first-party
+window.API_BASE = location.protocol === "file:" ? "https://anicrunch-backend.onrender.com" : "";
+
+// Shared deduplicated session lookup (prevents 2-3 duplicate /api/me requests per page load)
+let sessionPromise = null;
+window.getSessionUser = function(forceRefresh = false) {
+  if (!sessionPromise || forceRefresh) {
+    sessionPromise = fetch(`${window.API_BASE}/api/me`, { credentials: "include" })
+      .then(r => (r.ok ? r.json() : { user: null }))
+      .catch(() => ({ user: null }));
+  }
+  return sessionPromise;
+};
+
+// Shared escapeHtml helper
+if (typeof window.escapeHtml !== "function") {
+  window.escapeHtml = function(text) {
+    if (text === null || text === undefined) return "";
+    const div = document.createElement("div");
+    div.textContent = String(text);
+    return div.innerHTML;
+  };
+}
 
 // Auto-inject api-client.js if safeJikanFetch is missing
 if (typeof window.safeJikanFetch !== 'function' && !document.querySelector('script[src*="api-client.js"]')) {
   const apiClientScript = document.createElement('script');
   apiClientScript.src = '/api-client.js';
+  apiClientScript.async = false;
   document.head.appendChild(apiClientScript);
 }
 
@@ -36,6 +59,13 @@ window.handleImageError = function(img) {
   function initLayout() {
     if (document.body.classList.contains('layout-processed')) return;
     document.body.classList.add('layout-processed');
+
+    // Skip wrapping standalone auth pages in the sidebar + media player shell
+    const pathName = window.location.pathname;
+    if (pathName === '/login.html' || pathName === '/signup.html') {
+      document.body.classList.add('layout-ready');
+      return;
+    }
 
     // Find original structural nodes
     const origHeader = document.querySelector('header');
@@ -185,8 +215,8 @@ window.handleImageError = function(img) {
     topHeader.appendChild(headerSearchTarget);
     topHeader.appendChild(headerActions);
 
-    // Build content panel
-    const pageContainer = document.createElement('main');
+    // Build content panel (avoid nesting duplicate <main> inside <main>)
+    const pageContainer = document.createElement('div');
     pageContainer.className = 'page-container';
     pageContainer.id = 'pageContainer';
 
@@ -197,8 +227,13 @@ window.handleImageError = function(img) {
     appContainer.appendChild(sidebarNav);
     appContainer.appendChild(mainWrapper);
 
-    // Move content nodes inside the new page container
-    contentNodes.forEach(node => pageContainer.appendChild(node));
+    // Move content nodes inside the new page container (prevent double padding on nested .page-container)
+    contentNodes.forEach(node => {
+      if (node.classList && node.classList.contains('page-container')) {
+        node.style.padding = '0';
+      }
+      pageContainer.appendChild(node);
+    });
 
     // Inject layout container into body
     document.body.prepend(appContainer);
@@ -229,7 +264,7 @@ window.handleImageError = function(img) {
     };
 
     document.addEventListener('click', (e) => {
-      if (!sidebarNav.contains(e.target) && e.target !== hamburgerBtn) {
+      if (!sidebarNav.contains(e.target) && !hamburgerBtn.contains(e.target)) {
         sidebarNav.classList.remove('sidebar-open');
       }
     });
@@ -256,16 +291,28 @@ window.handleImageError = function(img) {
         document.body.classList.add(`theme-${nextTheme}`);
       }
 
-      // Show toast confirmation
-      const toastEl = document.getElementById("toast");
-      if (toastEl) {
+      // Show toast confirmation (create toast lazily if page lacks #toast)
+      let toastEl = document.getElementById("toast");
+      if (!toastEl) {
+        toastEl = document.createElement("div");
+        toastEl.id = "toast";
+        toastEl.className = "toast";
+        toastEl.setAttribute("role", "alert");
+        toastEl.setAttribute("aria-live", "polite");
+        toastEl.innerHTML = '<span class="toast-icon"></span><span class="toast-message"></span><div class="toast-progress"></div>';
+        document.body.appendChild(toastEl);
+      }
+      if (typeof window.showToast === "function") {
+        window.showToast(`Theme changed to: ${nextTheme.toUpperCase()}`, "info");
+      } else {
         const toastMsg = toastEl.querySelector(".toast-message");
         const toastIcon = toastEl.querySelector(".toast-icon");
         if (toastMsg) toastMsg.textContent = `Theme changed to: ${nextTheme.toUpperCase()}`;
         if (toastIcon) toastIcon.textContent = 'ℹ';
         toastEl.className = 'toast toast-info';
+        clearTimeout(window.__layoutToastTimer);
         requestAnimationFrame(() => toastEl.classList.add("show"));
-        setTimeout(() => toastEl.classList.remove("show"), 2000);
+        window.__layoutToastTimer = setTimeout(() => toastEl.classList.remove("show"), 2000);
       }
     };
 
@@ -273,7 +320,7 @@ window.handleImageError = function(img) {
     const currentPath = window.location.pathname;
     const menuItems = [
       { id: 'menuHome', paths: ['/', '/index.html'] },
-      { id: 'menuAnime', paths: ['/catalog.html', '/anime.html'] },
+      { id: 'menuAnime', paths: ['/catalog.html', '/anime.html'], prefix: '/anime/' },
       { id: 'menuManga', paths: ['/manga.html'] },
       { id: 'menuMusic', paths: ['/music.html'] },
       { id: 'menuTierList', paths: ['/tier-list.html'] },
@@ -288,33 +335,23 @@ window.handleImageError = function(img) {
     menuItems.forEach(item => {
       const el = document.getElementById(item.id);
       if (el) {
-        if (item.paths.includes(currentPath)) {
-          el.classList.add('active');
-        } else {
-          el.classList.remove('active');
-        }
+        const isActive = item.paths.includes(currentPath) || (item.prefix && currentPath.startsWith(item.prefix));
+        el.classList.toggle('active', Boolean(isActive));
       }
     });
 
-    // Populate Sidebar profile display if logged in
-    fetch(`${API_BASE}/api/me`, { credentials: "include" })
-      .then(r => r.json())
+    // Populate Sidebar profile display using deduplicated session lookup
+    window.getSessionUser()
       .then(d => {
         const footerAreaNode = document.getElementById('sidebarUserArea');
         if (footerAreaNode) {
-          if (d.user) {
+          if (d && d.user) {
             footerAreaNode.innerHTML = `Signed in as <strong style="color:var(--accent);" id="sidebarUsername"></strong>`;
             const usernameEl = document.getElementById('sidebarUsername');
             if (usernameEl) usernameEl.textContent = d.user.username;
           } else {
             footerAreaNode.innerHTML = `<a href="/login.html" style="text-decoration:none; color:var(--muted); font-weight:600;">Sign In</a>`;
           }
-        }
-      })
-      .catch(() => {
-        const footerAreaNode = document.getElementById('sidebarUserArea');
-        if (footerAreaNode) {
-          footerAreaNode.innerHTML = `<a href="/login.html" style="text-decoration:none; color:var(--muted); font-weight:600;">Sign In</a>`;
         }
       });
 
@@ -918,11 +955,79 @@ window.handleImageError = function(img) {
     let isShuffled = false;
     let isRadioMode = false;
 
-    // Web Audio API Setup
+    // Web Audio API Setup (only runs rAF while actually playing & visible)
     let audioCtx = null;
     let audioSrcNode = null;
     let analyserNode = null;
     let isAudioGraphSetup = false;
+    let visualizerRafId = null;
+    let pendingMetadataHandler = null;
+    let cachedCanvasW = 0;
+    let cachedCanvasH = 0;
+    let visualizerFreqData = null;
+
+    function syncVisualizerCanvasSize() {
+      if (!visualizerCanvas) return;
+      const w = visualizerCanvas.offsetWidth;
+      const h = visualizerCanvas.offsetHeight;
+      if (w > 0 && h > 0 && (w !== cachedCanvasW || h !== cachedCanvasH)) {
+        cachedCanvasW = w;
+        cachedCanvasH = h;
+        visualizerCanvas.width = w;
+        visualizerCanvas.height = h;
+      }
+    }
+
+    function stopVisualizerLoop() {
+      if (visualizerRafId !== null) {
+        cancelAnimationFrame(visualizerRafId);
+        visualizerRafId = null;
+      }
+      if (visualizerCanvas && cachedCanvasW > 0 && cachedCanvasH > 0) {
+        const ctx = visualizerCanvas.getContext("2d");
+        ctx.clearRect(0, 0, cachedCanvasW, cachedCanvasH);
+      }
+    }
+
+    function startVisualizerLoop() {
+      if (!visualizerCanvas || !isVisualizerActive || !analyserNode || mediaEl.paused || document.hidden) return;
+      if (visualizerRafId !== null) return;
+      syncVisualizerCanvasSize();
+      const ctx = visualizerCanvas.getContext("2d");
+      if (!visualizerFreqData) {
+        visualizerFreqData = new Uint8Array(analyserNode.frequencyBinCount);
+      }
+
+      function render() {
+        if (!isVisualizerActive || !analyserNode || mediaEl.paused || document.hidden) {
+          visualizerRafId = null;
+          ctx.clearRect(0, 0, cachedCanvasW, cachedCanvasH);
+          return;
+        }
+        analyserNode.getByteFrequencyData(visualizerFreqData);
+        ctx.clearRect(0, 0, cachedCanvasW, cachedCanvasH);
+        const len = visualizerFreqData.length;
+        const barWidth = (cachedCanvasW / len) * 2;
+        let x = 0;
+        for (let i = 0; i < len; i++) {
+          const norm = visualizerFreqData[i] / 255;
+          const barHeight = norm * cachedCanvasH * 0.7;
+          ctx.fillStyle = `rgba(255, 127, 17, ${0.15 + norm * 0.35})`;
+          ctx.fillRect(x, cachedCanvasH - barHeight, barWidth - 1, barHeight);
+          x += barWidth;
+        }
+        visualizerRafId = requestAnimationFrame(render);
+      }
+      visualizerRafId = requestAnimationFrame(render);
+    }
+
+    if (typeof ResizeObserver === "function" && visualizerCanvas) {
+      new ResizeObserver(() => syncVisualizerCanvasSize()).observe(visualizerCanvas);
+    }
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) stopVisualizerLoop();
+      else if (!mediaEl.paused && isVisualizerActive) startVisualizerLoop();
+    });
 
     function initAudioGraph() {
       if (isAudioGraphSetup) return;
@@ -937,43 +1042,44 @@ window.handleImageError = function(img) {
         audioSrcNode.connect(analyserNode);
         analyserNode.connect(audioCtx.destination);
         isAudioGraphSetup = true;
-        drawVisualizerLoop();
       } catch (err) {
         console.warn("Web Audio API visualizer init skipped (CORS or autoplay constraint):", err.message);
       }
     }
 
-    function drawVisualizerLoop() {
-      if (!visualizerCanvas) return;
-      const ctx = visualizerCanvas.getContext("2d");
-      
-      function render() {
-        requestAnimationFrame(render);
-        if (!isVisualizerActive || !analyserNode || mediaEl.paused) {
-          ctx.clearRect(0, 0, visualizerCanvas.width, visualizerCanvas.height);
-          return;
-        }
-        
-        visualizerCanvas.width = visualizerCanvas.offsetWidth;
-        visualizerCanvas.height = visualizerCanvas.offsetHeight;
-        
-        const bufferLength = analyserNode.frequencyBinCount;
-        const dataArray = new Uint8Array(bufferLength);
-        analyserNode.getByteFrequencyData(dataArray);
-
-        ctx.clearRect(0, 0, visualizerCanvas.width, visualizerCanvas.height);
-        const barWidth = (visualizerCanvas.width / bufferLength) * 2;
-        let x = 0;
-
-        for (let i = 0; i < bufferLength; i++) {
-          const barHeight = (dataArray[i] / 255) * visualizerCanvas.height * 0.7;
-          ctx.fillStyle = `rgba(255, 127, 17, ${0.15 + (dataArray[i] / 255) * 0.35})`;
-          ctx.fillRect(x, visualizerCanvas.height - barHeight, barWidth - 1, barHeight);
-          x += barWidth;
-        }
+    function resolveAbsoluteUrl(url) {
+      try {
+        return new URL(url, window.location.href).href;
+      } catch (_) {
+        return url;
       }
-      render();
     }
+
+    function clearPendingMetadataListener() {
+      if (pendingMetadataHandler) {
+        mediaEl.removeEventListener('loadedmetadata', pendingMetadataHandler);
+        pendingMetadataHandler = null;
+      }
+    }
+
+    // Helper for radio mode control
+    window.setPlayerRadioMode = function(enabled) {
+      isRadioMode = Boolean(enabled);
+    };
+
+    // Append a track to queue without interrupting current playback
+    window.addToPlayerQueue = function(track) {
+      if (!track) return false;
+      const exists = playQueue.some(t =>
+        (track.key && t.key && t.key === track.key) ||
+        (t.title === track.title && t.animeTitle === track.animeTitle)
+      );
+      if (!exists) {
+        playQueue.push(track);
+        updateQueueUI();
+      }
+      return true;
+    };
 
     // Media URL Proxy Resolver
     window.proxyMediaUrl = function(rawUrl, source) {
@@ -1022,7 +1128,9 @@ window.handleImageError = function(img) {
       const finalUrl = window.proxyMediaUrl(streamSource, track.source);
 
       if (!finalUrl) {
-        alert("No playable audio or video stream available for this theme.");
+        if (typeof window.showToast === "function") {
+          window.showToast("No playable audio or video stream available for this theme.", "warning");
+        }
         return;
       }
 
@@ -1055,15 +1163,22 @@ window.handleImageError = function(img) {
         videoToggleBtn.classList.remove("active");
       }
 
-      // Set media source
-      mediaEl.src = finalUrl;
+      // Set media source safely (avoid reloading identical absolute URL)
+      clearPendingMetadataListener();
+      const targetAbsUrl = resolveAbsoluteUrl(finalUrl);
+      if (mediaEl.src !== targetAbsUrl) {
+        mediaEl.src = finalUrl;
+      }
       playerEl.classList.add("active");
 
-      // Auto-unlock Web Audio API context
-      if (audioCtx && audioCtx.state === "suspended") {
-        audioCtx.resume();
-      } else {
-        initAudioGraph();
+      // Auto-unlock Web Audio API context (only when proxied/same-origin so CORS never silences playback)
+      const isCorsSafe = finalUrl.startsWith("/") || finalUrl.startsWith(window.location.origin) || finalUrl.includes("/api/media") || finalUrl.includes("/api/stream");
+      if (isCorsSafe) {
+        if (audioCtx && audioCtx.state === "suspended") {
+          audioCtx.resume().catch(() => {});
+        } else if (!isAudioGraphSetup) {
+          initAudioGraph();
+        }
       }
 
       mediaEl.play().catch(e => console.log("Playback interaction required:", e.message));
@@ -1131,14 +1246,17 @@ window.handleImageError = function(img) {
           const curTime = mediaEl.currentTime;
           const wasPlaying = !mediaEl.paused;
           const videoProxyUrl = window.proxyMediaUrl(currentTrack.videoUrl, "animethemes");
+          const videoAbsUrl = resolveAbsoluteUrl(videoProxyUrl);
 
-          if (mediaEl.src !== videoProxyUrl) {
+          if (mediaEl.src !== videoAbsUrl) {
+            clearPendingMetadataListener();
             mediaEl.src = videoProxyUrl;
-            mediaEl.addEventListener('loadedmetadata', function onLoaded() {
+            pendingMetadataHandler = function onLoaded() {
+              clearPendingMetadataListener();
               mediaEl.currentTime = curTime;
               if (wasPlaying) mediaEl.play().catch(()=>{});
-              mediaEl.removeEventListener('loadedmetadata', onLoaded);
-            });
+            };
+            mediaEl.addEventListener('loadedmetadata', pendingMetadataHandler);
           }
         }
       } else {
@@ -1151,14 +1269,17 @@ window.handleImageError = function(img) {
           const curTime = mediaEl.currentTime;
           const wasPlaying = !mediaEl.paused;
           const audioProxyUrl = window.proxyMediaUrl(currentTrack.audioUrl, currentTrack.source);
+          const audioAbsUrl = resolveAbsoluteUrl(audioProxyUrl);
 
-          if (mediaEl.src !== audioProxyUrl) {
+          if (mediaEl.src !== audioAbsUrl) {
+            clearPendingMetadataListener();
             mediaEl.src = audioProxyUrl;
-            mediaEl.addEventListener('loadedmetadata', function onLoaded() {
+            pendingMetadataHandler = function onLoaded() {
+              clearPendingMetadataListener();
               mediaEl.currentTime = curTime;
               if (wasPlaying) mediaEl.play().catch(()=>{});
-              mediaEl.removeEventListener('loadedmetadata', onLoaded);
-            });
+            };
+            mediaEl.addEventListener('loadedmetadata', pendingMetadataHandler);
           }
         }
       }
@@ -1176,6 +1297,8 @@ window.handleImageError = function(img) {
     window.toggleVisualizer = function(force = null) {
       isVisualizerActive = typeof force === "boolean" ? force : !isVisualizerActive;
       visualizerToggleBtn.classList.toggle("active", isVisualizerActive);
+      if (isVisualizerActive && !mediaEl.paused) startVisualizerLoop();
+      else stopVisualizerLoop();
     };
 
     window.toggleQueueDrawer = function(force = null) {
@@ -1206,11 +1329,15 @@ window.handleImageError = function(img) {
       playQueue.forEach((t, i) => {
         const item = document.createElement("div");
         item.className = `queue-item ${i === queueIndex ? 'active' : ''}`;
+        const safeArt = window.escapeHtml(t.artwork || '/favicon.png');
+        const safeTitle = window.escapeHtml(t.title || 'Theme');
+        const safeAnime = window.escapeHtml(t.animeTitle || 'Anime');
+        const safeLabel = t.themeLabel ? ` • ${window.escapeHtml(t.themeLabel)}` : '';
         item.innerHTML = `
-          <img src="${t.artwork || '/favicon.png'}" class="queue-item-thumb" alt="">
+          <img src="${safeArt}" class="queue-item-thumb" alt="">
           <div class="queue-item-info">
-            <div class="queue-item-title">${t.title || 'Theme'}</div>
-            <div class="queue-item-sub">${t.animeTitle || 'Anime'} ${t.themeLabel ? `• ${t.themeLabel}` : ''}</div>
+            <div class="queue-item-title">${safeTitle}</div>
+            <div class="queue-item-sub">${safeAnime}${safeLabel}</div>
           </div>
         `;
         item.onclick = () => {
@@ -1307,6 +1434,9 @@ window.handleImageError = function(img) {
     };
 
     window.closeMusicPlayer = function() {
+      isRadioMode = false;
+      clearPendingMetadataListener();
+      stopVisualizerLoop();
       mediaEl.pause();
       mediaEl.src = "";
       playerEl.classList.remove("active");
@@ -1318,10 +1448,12 @@ window.handleImageError = function(img) {
     // Event Listeners on Media Element
     mediaEl.addEventListener("play", () => {
       playPauseBtn.textContent = "⏸";
+      if (isVisualizerActive) startVisualizerLoop();
       window.dispatchEvent(new CustomEvent("anicrunch_player_change", { detail: { track: currentTrack, isPlaying: true } }));
     });
     mediaEl.addEventListener("pause", () => {
       playPauseBtn.textContent = "▶";
+      stopVisualizerLoop();
       window.dispatchEvent(new CustomEvent("anicrunch_player_change", { detail: { track: currentTrack, isPlaying: false } }));
     });
     mediaEl.addEventListener("timeupdate", () => {

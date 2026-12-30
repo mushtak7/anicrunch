@@ -228,15 +228,16 @@
 
     .password-toggle {
       position: absolute;
-      right: 16px;
+      right: 14px;
       top: 50%;
       transform: translateY(-50%);
       background: none;
       border: none;
       color: var(--muted);
       cursor: pointer;
-      font-size: 18px;
-      padding: 4px;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 4px 6px;
       transition: color 0.3s ease;
     }
 
@@ -589,9 +590,7 @@
               aria-describedby="passwordError passwordStrength"
             >
             
-            <button type="button" class="password-toggle" onclick="togglePassword()" aria-label="Toggle password visibility">
-              
-            </button>
+            <button type="button" class="password-toggle" onclick="togglePassword()" aria-label="Show password">Show</button>
           </div>
           <span class="input-error" id="passwordError"></span>
           
@@ -872,8 +871,8 @@
         successMsg.classList.add('show');
         
         setTimeout(() => {
-          location.href = '/login.html';
-        }, 2000);
+          location.href = '/';
+        }, 1200);
       } else {
         // Error
         document.getElementById('errorText').textContent = data.message || 'Failed to create account';

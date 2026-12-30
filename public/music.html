@@ -15,6 +15,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800;900&family=Poppins:wght@300;400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/style.css">
+  <script src="/api-client.js"></script>
   <script src="/layout.js"></script>
 
   <style>
@@ -42,7 +43,7 @@
       font-family: 'Poppins', sans-serif;
     }
 
-    /* Ambient Dynamic Aura Background */
+    /* Ambient Dynamic Aura Background (static GPU-friendly gradients instead of animated blur(90px) layers) */
     .lounge-ambient-wrapper {
       position: fixed;
       inset: 0;
@@ -53,39 +54,29 @@
     .aura-blob {
       position: absolute;
       border-radius: 50%;
-      filter: blur(90px);
-      opacity: 0.65;
-      animation: floatAura 18s ease-in-out infinite alternate;
-      transition: background 1s ease;
+      opacity: 0.85;
+      transition: background 0.8s ease;
     }
     .aura-blob-1 {
-      width: 550px;
-      height: 550px;
-      top: -100px;
-      right: 5%;
-      background: var(--aura-color-1);
-    }
-    .aura-blob-2 {
       width: 650px;
       height: 650px;
-      top: 35%;
-      left: -150px;
-      background: var(--aura-color-2);
-      animation-duration: 24s;
+      top: -180px;
+      right: -40px;
+      background: radial-gradient(circle, var(--aura-color-1) 0%, transparent 70%);
+    }
+    .aura-blob-2 {
+      width: 720px;
+      height: 720px;
+      top: 30%;
+      left: -220px;
+      background: radial-gradient(circle, var(--aura-color-2) 0%, transparent 70%);
     }
     .aura-blob-3 {
-      width: 500px;
-      height: 500px;
-      bottom: -80px;
-      right: 15%;
-      background: var(--aura-color-3);
-      animation-duration: 20s;
-    }
-
-    @keyframes floatAura {
-      0% { transform: translate(0, 0) scale(1); }
-      50% { transform: translate(40px, -30px) scale(1.08); }
-      100% { transform: translate(-30px, 40px) scale(0.95); }
+      width: 560px;
+      height: 560px;
+      bottom: -160px;
+      right: 10%;
+      background: radial-gradient(circle, var(--aura-color-3) 0%, transparent 70%);
     }
 
     /* Page Container */
@@ -448,7 +439,7 @@
     }
     .vibe-station-card {
       position: relative;
-      background: var(--lounge-card);
+      background: rgba(18, 19, 32, 0.88);
       border: 1px solid var(--lounge-border);
       border-radius: 18px;
       padding: 16px 18px;
@@ -456,8 +447,7 @@
       flex-direction: column;
       gap: 8px;
       cursor: pointer;
-      backdrop-filter: blur(16px);
-      transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+      transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1), background 0.25s, border-color 0.25s, box-shadow 0.25s;
       overflow: hidden;
       user-select: none;
     }
@@ -685,7 +675,7 @@
 
     .vibe-anime-card {
       position: relative;
-      background: var(--lounge-card);
+      background: rgba(18, 19, 32, 0.92);
       border: 1px solid var(--lounge-border);
       border-radius: 20px;
       overflow: hidden;
@@ -694,7 +684,6 @@
       cursor: pointer;
       transition: transform 0.35s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.3s, box-shadow 0.35s;
       box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
-      backdrop-filter: blur(12px);
     }
     .vibe-anime-card:hover {
       transform: translateY(-8px);
@@ -1516,6 +1505,7 @@
   let currentHeroAnime = null;
   let currentHeroTrack = null;
   let searchDebounceTimer = null;
+  let musicSearchSeq = 0;
   let activeVibeStation = null;
 
   // Ambient soundscape generator state
@@ -1672,13 +1662,17 @@
 
   function syncHeroWithActiveTrack(track, isPlaying) {
     currentHeroTrack = track;
-    updateHeroDisplay(track, { title: track.animeTitle }, isPlaying);
+    const preserveHeroImages = (currentHeroAnime && (currentHeroAnime.title === track.animeTitle || currentHeroAnime.mal_id === track.malId))
+      ? currentHeroAnime.images
+      : undefined;
+    updateHeroDisplay(track, { title: track.animeTitle, images: preserveHeroImages }, isPlaying);
   }
 
   // 4. Category Switcher
   function setMusicCategory(cat) {
     currentCategory = cat;
     activeVibeStation = null;
+    if (typeof window.setPlayerRadioMode === 'function') window.setPlayerRadioMode(false);
     
     // Clear vibe cards active state
     document.querySelectorAll(".vibe-station-card").forEach(c => c.classList.remove("active"));
@@ -1707,6 +1701,7 @@
       startRadioStream();
       return;
     }
+    if (typeof window.setPlayerRadioMode === 'function') window.setPlayerRadioMode(false);
 
     // Deactivate category tabs
     document.querySelectorAll(".lounge-tab-pill").forEach(c => c.classList.remove("active"));
@@ -1748,9 +1743,9 @@
     };
 
     const chosen = palettes[vibeKey] || palettes.chill;
-    b1.style.background = chosen[0];
-    b2.style.background = chosen[1];
-    b3.style.background = chosen[2];
+    b1.style.background = `radial-gradient(circle, ${chosen[0]} 0%, transparent 70%)`;
+    b2.style.background = `radial-gradient(circle, ${chosen[1]} 0%, transparent 70%)`;
+    b3.style.background = `radial-gradient(circle, ${chosen[2]} 0%, transparent 70%)`;
   }
 
   // 6. Render Anime Grid
@@ -1781,66 +1776,104 @@
   }
 
   function renderAnimeCards(list, container) {
-    container.innerHTML = "";
     list.forEach(anime => {
       const card = document.createElement("div");
       card.className = "vibe-anime-card";
-      const poster = anime.image || '/favicon.png';
+      const poster = escapeHtml(anime.image || window.DEFAULT_POSTER_SVG || '/favicon.png');
+      const identifier = anime.mal_id || anime.slug || '';
+      const safeIdArg = JSON.stringify(identifier).replace(/"/g, '&quot;');
+      const safeScore = anime.score ? escapeHtml(String(anime.score)) : '';
+      const safeYear = escapeHtml(String(anime.year || anime.season || 'Anime'));
+      const safeEps = anime.episodes ? `<span>${escapeHtml(String(anime.episodes))} eps</span>` : '';
       
       card.innerHTML = `
         <div class="card-poster-viewport">
-          <img src="${poster}" class="card-poster-img" alt="${escapeHtml(anime.title)}">
+          <img src="${poster}" class="card-poster-img" alt="${escapeHtml(anime.title)}" loading="lazy" onerror="handleImageError(this)">
           
           <!-- Vinyl Disc peek on hover -->
           <div class="card-vinyl-peek">
-            <img src="${poster}" class="card-vinyl-center" alt="">
+            <img src="${poster}" class="card-vinyl-center" alt="" loading="lazy" onerror="handleImageError(this)">
             <div class="card-vinyl-dot"></div>
           </div>
 
           <div class="card-badges-top">
-            ${anime.score ? `<span class="card-badge-score">${anime.score}</span>` : ''}
+            ${safeScore ? `<span class="card-badge-score">${safeScore}</span>` : ''}
             <span class="card-badge-themes">OP/ED</span>
           </div>
 
           <!-- Quick Play Hover Action -->
           <div class="card-quick-play-overlay">
-            <button class="card-quick-play-btn" title="Quick Play Main Theme" onclick="event.stopPropagation(); quickPlayAnimeTheme(${anime.mal_id})">
+            <button class="card-quick-play-btn" title="Quick Play Main Theme" onclick="event.stopPropagation(); quickPlayAnimeTheme(${safeIdArg})">
               ▶
             </button>
-            <div style="font-size: 11px; color: #ff3cac; font-weight: 700;">${anime.year || anime.season || 'Anime'}</div>
+            <div style="font-size: 11px; color: #ff3cac; font-weight: 700;">${safeYear}</div>
           </div>
         </div>
         <div class="card-details">
           <div class="card-title" title="${escapeHtml(anime.title)}">${escapeHtml(anime.title)}</div>
           <div class="card-meta-sub">
             <span>${escapeHtml(anime.studios || anime.status || 'Series')}</span>
-            ${anime.episodes ? `<span>${anime.episodes} eps</span>` : ''}
+            ${safeEps}
           </div>
         </div>
       `;
-      card.onclick = () => openThemeDrawer(anime.mal_id);
+      if (identifier) {
+        card.onclick = () => openThemeDrawer(identifier);
+      }
       container.appendChild(card);
     });
   }
 
-  // Quick Play Theme directly from grid hover
-  async function quickPlayAnimeTheme(malId) {
+  // Quick Play Theme directly from grid hover (supports both MAL ID and AnimeThemes slug)
+  async function quickPlayAnimeTheme(identifier) {
+    if (!identifier) {
+      showLoungeToast("No playable track found for this title.");
+      return;
+    }
     showLoungeToast("Tuning frequencies...");
     try {
-      const res = await fetch(`${API_BASE}/api/music/themes/${malId}`);
+      const res = await fetch(`${API_BASE}/api/music/themes/${encodeURIComponent(identifier)}`);
       if (res.ok) {
         const data = await res.json();
-        const op = (data.tracks || []).find(t => t.themeType === 'OP') || data.tracks[0];
+        const op = (data.tracks || []).find(t => t.themeType === 'OP' && (t.audioUrl || t.videoUrl))
+          || (data.tracks || []).find(t => t.audioUrl || t.videoUrl)
+          || data.tracks[0];
         if (op) {
-          window.playThemeTrack(op, data.tracks, 0, false);
-          showLoungeToast(`▶ Playing ${op.title} (${data.anime.title})`);
-        } else {
-          showLoungeToast("No playable track found for this title.");
+          const playable = await ensurePlayableTrack(op);
+          if (playable) {
+            window.playThemeTrack(playable, data.tracks, Math.max(0, data.tracks.indexOf(op)), false);
+            showLoungeToast(`▶ Playing ${playable.title} (${data.anime.title})`);
+            return;
+          }
         }
+        showLoungeToast("No playable track found for this title.");
       }
     } catch (e) {
       showLoungeToast("Error loading track.");
     }
+  }
+
+  async function ensurePlayableTrack(track) {
+    if (!track) return null;
+    if (track.audioUrl || track.videoUrl || track.url) return track;
+    try {
+      const qs = new URLSearchParams({
+        animeId: track.malId || '',
+        animeTitle: track.animeTitle || '',
+        songTitle: track.title || '',
+        artist: track.artist || '',
+        themeLabel: track.themeLabel || '',
+        themeType: track.themeType || 'OP'
+      }).toString();
+      const res = await fetch(`${API_BASE}/api/music/match?${qs}`);
+      if (res.ok) {
+        const d = await res.json();
+        if (d.success && d.track) {
+          return { ...track, ...d.track, artwork: d.track.artwork || track.artwork };
+        }
+      }
+    } catch (_) {}
+    return null;
   }
 
   // 7. Surprise Mix Feature
@@ -1862,6 +1895,7 @@
       if (res.ok) {
         const data = await res.json();
         if (data.tracks && data.tracks.length > 0) {
+          if (typeof window.setPlayerRadioMode === 'function') window.setPlayerRadioMode(true);
           window.playThemeTrack(data.tracks[0], data.tracks, 0, false);
           
           grid.innerHTML = `
@@ -1896,16 +1930,19 @@
     if (clearBtn) clearBtn.style.display = query.length > 0 ? "block" : "none";
 
     if (!query || query.trim().length < 2) {
+      musicSearchSeq++;
       renderCategoryView(currentCategory);
       return;
     }
 
+    const seq = ++musicSearchSeq;
     searchDebounceTimer = setTimeout(async () => {
       const grid = document.getElementById("animeThemeGrid");
       grid.innerHTML = `<div style="grid-column: 1/-1; padding: 40px; text-align: center; color: var(--muted);">Searching anime & tracks for "${escapeHtml(query)}"...</div>`;
 
       try {
         const res = await fetch(`${API_BASE}/api/music/search?q=${encodeURIComponent(query)}`);
+        if (seq !== musicSearchSeq) return;
         const data = await res.json();
         grid.innerHTML = "";
 
@@ -1919,16 +1956,16 @@
           data.songs.forEach(song => {
             const card = document.createElement("div");
             card.className = "vibe-anime-card";
-            const art = song.artwork || '/favicon.png';
+            const art = escapeHtml(song.artwork || window.DEFAULT_POSTER_SVG || '/favicon.png');
             card.innerHTML = `
               <div class="card-poster-viewport">
-                <img src="${art}" class="card-poster-img" alt="">
+                <img src="${art}" class="card-poster-img" alt="" loading="lazy" onerror="handleImageError(this)">
                 <div class="card-vinyl-peek">
-                  <img src="${art}" class="card-vinyl-center" alt="">
+                  <img src="${art}" class="card-vinyl-center" alt="" loading="lazy" onerror="handleImageError(this)">
                   <div class="card-vinyl-dot"></div>
                 </div>
                 <div class="card-badges-top">
-                  <span class="card-badge-themes" style="background:#ff3cac;">${song.themeLabel || 'Song'}</span>
+                  <span class="card-badge-themes" style="background:#ff3cac;">${escapeHtml(song.themeLabel || 'Song')}</span>
                 </div>
                 <div class="card-quick-play-overlay">
                   <button class="card-quick-play-btn" title="Play Song">▶</button>
@@ -1945,11 +1982,12 @@
           });
         }
 
-        // Anime Results
+        // Anime Results (appended below song hits without wiping grid)
         if (data.anime && data.anime.length > 0) {
           renderAnimeCards(data.anime, grid);
         }
       } catch (err) {
+        if (seq !== musicSearchSeq) return;
         console.error("Search error:", err);
       }
     }, 300);
@@ -1971,12 +2009,21 @@
     }
   }
 
-  // 10. Open Theme Drawer Modal
+  // 10. Open Theme Drawer Modal (reset previous anime header before loading)
   async function openThemeDrawer(identifier) {
+    if (!identifier) return;
     const modal = document.getElementById("themeDrawerModal");
     const opsList = document.getElementById("drawerOpeningsList");
     const edsList = document.getElementById("drawerEndingsList");
 
+    document.getElementById("drawerAnimeTitle").textContent = "Loading...";
+    document.getElementById("drawerAnimeImg").src = window.DEFAULT_POSTER_SVG || "/favicon.png";
+    document.getElementById("drawerBackdropBlur").style.backgroundImage = "none";
+    document.getElementById("drawerScore").textContent = "—";
+    document.getElementById("drawerEpisodes").textContent = "—";
+    document.getElementById("drawerSeason").textContent = "—";
+    document.getElementById("drawerStudio").textContent = "—";
+    document.getElementById("drawerSynopsis").textContent = "Resolving anime themes catalog...";
     opsList.innerHTML = `<div style="color: var(--muted); font-size: 13px;">⏳ Resolving anime themes catalog...</div>`;
     edsList.innerHTML = `<div style="color: var(--muted); font-size: 13px;">⏳ Resolving anime themes catalog...</div>`;
     modal.style.display = "flex";
@@ -2010,6 +2057,8 @@
       const isPlaying = typeof window.isThemePlayerPlaying === 'function' && window.isThemePlayerPlaying();
       if (cur) highlightCurrentlyPlayingInDrawer(cur, isPlaying);
     } catch (err) {
+      document.getElementById("drawerAnimeTitle").textContent = "Unavailable";
+      document.getElementById("drawerSynopsis").textContent = "Could not load themes for this anime.";
       opsList.innerHTML = `<div style="color: var(--error);">Error resolving themes.</div>`;
       edsList.innerHTML = "";
     }
@@ -2022,16 +2071,19 @@
       return;
     }
 
-    themeTracks.forEach((t, idx) => {
+    themeTracks.forEach((t) => {
       const isFav = isThemeFavorited(t);
+      const trueIndex = Math.max(0, allTracks.indexOf(t));
       const row = document.createElement("div");
       row.className = "drawer-theme-card";
+      row.dataset.trackKey = t.key || "";
       row.dataset.trackTitle = t.title || "";
+      row.dataset.animeTitle = t.animeTitle || "";
       row.dataset.themeLabel = t.themeLabel || "";
 
       row.innerHTML = `
         <div class="theme-card-left">
-          <span class="theme-tag-pill ${t.themeType === 'ED' ? 'ed' : ''}">${t.themeLabel || t.themeType}</span>
+          <span class="theme-tag-pill ${t.themeType === 'ED' ? 'ed' : ''}">${escapeHtml(t.themeLabel || t.themeType || 'Theme')}</span>
           <div class="theme-text-block">
             <div class="theme-song-name">
               <span class="track-title-label">${escapeHtml(t.title || 'Theme')}</span>
@@ -2042,9 +2094,9 @@
                 <span class="eq-bar"></span>
               </span>
             </div>
-            <div class="theme-artist-name">by ${escapeHtml(t.artist || 'Unknown Artist')} ${t.episodes ? `(${t.episodes})` : ''}</div>
+            <div class="theme-artist-name">by ${escapeHtml(t.artist || 'Unknown Artist')} ${t.episodes ? `(${escapeHtml(t.episodes)})` : ''}</div>
             <div class="theme-badges-row">
-              ${t.resolution ? `<span class="theme-qual-badge hd">${t.resolution}</span>` : ''}
+              ${t.resolution ? `<span class="theme-qual-badge hd">${escapeHtml(t.resolution)}</span>` : ''}
               ${t.isCreditless ? `<span class="theme-qual-badge nc">Creditless</span>` : ''}
             </div>
           </div>
@@ -2057,8 +2109,18 @@
         </div>
       `;
 
-      const startPlayback = (inVideoMode = false) => {
-        window.playThemeTrack(t, allTracks, idx, inVideoMode);
+      const startPlayback = async (inVideoMode = false) => {
+        let trackToPlay = t;
+        if (!t.audioUrl && !t.videoUrl && !t.url) {
+          showLoungeToast(`Resolving preview for "${t.title}"...`);
+          trackToPlay = await ensurePlayableTrack(t);
+          if (!trackToPlay) {
+            showLoungeToast("No stream found for this track.");
+            return;
+          }
+          Object.assign(t, trackToPlay);
+        }
+        window.playThemeTrack(trackToPlay, allTracks, trueIndex, inVideoMode);
       };
 
       row.onclick = () => startPlayback(false);
@@ -2068,10 +2130,19 @@
       if (vidBtn) vidBtn.onclick = (e) => { e.stopPropagation(); startPlayback(true); };
 
       const queueBtn = row.querySelector(".theme-queue-btn");
-      if (queueBtn) queueBtn.onclick = (e) => {
+      if (queueBtn) queueBtn.onclick = async (e) => {
         e.stopPropagation();
-        window.playThemeTrack(t);
-        showLoungeToast(`Added "${t.title}" to queue`);
+        const playable = (t.audioUrl || t.videoUrl || t.url) ? t : await ensurePlayableTrack(t);
+        if (!playable) {
+          showLoungeToast("No stream found to queue.");
+          return;
+        }
+        if (typeof window.addToPlayerQueue === 'function') {
+          window.addToPlayerQueue(playable);
+        } else {
+          window.playThemeTrack(playable);
+        }
+        showLoungeToast(`Added "${playable.title}" to queue`);
       };
 
       const favBtn = row.querySelector(".theme-fav-btn");
@@ -2087,8 +2158,10 @@
   function highlightCurrentlyPlayingInDrawer(currentTrack, isPlaying) {
     if (!currentTrack) return;
     document.querySelectorAll(".drawer-theme-card").forEach(card => {
-      const match = (card.dataset.trackTitle && card.dataset.trackTitle === currentTrack.title) ||
-                    (card.dataset.themeLabel && card.dataset.themeLabel === currentTrack.themeLabel);
+      const keyMatch = currentTrack.key && card.dataset.trackKey && card.dataset.trackKey === currentTrack.key;
+      const titleAnimeMatch = card.dataset.trackTitle === currentTrack.title &&
+        (!currentTrack.animeTitle || !card.dataset.animeTitle || card.dataset.animeTitle === currentTrack.animeTitle);
+      const match = Boolean(keyMatch || titleAnimeMatch);
       const eq = card.querySelector(".theme-track-eq");
       if (match && isPlaying) {
         card.classList.add("is-currently-playing");

@@ -69,46 +69,51 @@ function escapeHtml(text) {
   return div.innerHTML;
 }
 
-  // Resilient fetch helper for Manga
+  // Resilient fetch helper for Manga (respects legitimate empty search results!)
   async function queuedMangaFetch(url) {
     if (typeof window.safeJikanFetch === 'function') {
       const res = await window.safeJikanFetch(url);
-      const data = res.data ? res.data : res;
-      if (Array.isArray(data) && data.length > 0) return data;
+      if (res && typeof res === 'object' && 'data' in res) {
+        const list = Array.isArray(res.data) ? res.data : [];
+        if (!res.isFallback) return list;
+        if (url.includes("type=novel")) {
+          return list.filter(m => m.type === "Novel");
+        }
+        return list;
+      }
     }
 
     try {
       const res = await fetch(url);
       if (res.ok) {
         const json = await res.json();
-        if (Array.isArray(json.data) && json.data.length > 0) return json.data;
+        return Array.isArray(json.data) ? json.data : [];
       }
     } catch (_) {}
 
-    // High availability fallback for Manga / Novels
     const fallbackList = window.FALLBACK_MANGA_CATALOG || [];
+    if (url.includes("q=")) return [];
     if (url.includes("type=novel")) {
-      const novels = fallbackList.filter(m => m.type === "Novel");
-      return novels.length > 0 ? novels : fallbackList;
+      return fallbackList.filter(m => m.type === "Novel");
     }
-    const manga = fallbackList.filter(m => m.type === "Manga");
-    return manga.length > 0 ? manga : fallbackList;
+    return fallbackList.filter(m => m.type === "Manga");
   }
 
+  let mangaSearchSeq = 0;
+
   document.addEventListener("DOMContentLoaded", () => {
-    // Auth Check
-    fetch(`${API_BASE}/api/me`, { credentials: "include" })
-      .then(r => r.json())
+    // Auth Check (deduplicated)
+    (typeof window.getSessionUser === 'function' ? window.getSessionUser() : fetch(`${API_BASE}/api/me`, { credentials: "include" }).then(r => r.json()).catch(() => ({})))
       .then(d => {
         const authArea = document.getElementById("authArea");
-        if (d.user && authArea) {
+        if (d && d.user && authArea) {
           authArea.innerHTML = `<span style="color:var(--muted)">${escapeHtml(d.user.username)}</span>`;
         }
-      }).catch(() => {});
+      });
 
     loadDiscoveryManga();
 
-    // Bind manga search input
+    // Bind manga search input (allow >= 2 chars e.g. "86", with stale-response guard)
     const searchInput = document.getElementById("search");
     if (searchInput) {
       searchInput.placeholder = "Search manga and light novels...";
@@ -116,12 +121,14 @@ function escapeHtml(text) {
       searchInput.oninput = (e) => {
         const query = e.target.value.trim();
         clearTimeout(searchTimeout);
-        if (query.length < 3) {
+        if (query.length < 2) {
+          mangaSearchSeq++;
           document.getElementById("mangaSearchBlock").style.display = "none";
           document.getElementById("mangaDiscoveryBlock").style.display = "block";
           return;
         }
 
+        const seq = ++mangaSearchSeq;
         searchTimeout = setTimeout(async () => {
           document.getElementById("mangaSearchBlock").style.display = "block";
           document.getElementById("mangaDiscoveryBlock").style.display = "none";
@@ -131,31 +138,32 @@ function escapeHtml(text) {
           
           try {
             const data = await queuedMangaFetch(`https://api.jikan.moe/v4/manga?q=${encodeURIComponent(query)}&limit=12`);
+            if (seq !== mangaSearchSeq) return;
             renderMangaGrid(grid, data);
           } catch (err) {
+            if (seq !== mangaSearchSeq) return;
             grid.innerHTML = `<div style="grid-column:1/-1; text-align:center; color:var(--error); padding:20px;">Search failed. Please retry.</div>`;
           }
-        }, 500);
+        }, 350);
       };
     }
   });
 
   async function loadDiscoveryManga() {
-    try {
-      const popManga = await queuedMangaFetch("https://api.jikan.moe/v4/top/manga?filter=bypopularity&limit=6");
-      renderMangaGrid(document.getElementById("popularMangaGrid"), popManga);
-    } catch (e) {
-      const fallbackList = window.FALLBACK_MANGA_CATALOG || [];
-      renderMangaGrid(document.getElementById("popularMangaGrid"), fallbackList.filter(m => m.type === "Manga"));
-    }
+    const [popRes, novelRes] = await Promise.allSettled([
+      queuedMangaFetch("https://api.jikan.moe/v4/top/manga?filter=bypopularity&limit=6"),
+      queuedMangaFetch("https://api.jikan.moe/v4/top/manga?type=novel&limit=6")
+    ]);
 
-    try {
-      const novels = await queuedMangaFetch("https://api.jikan.moe/v4/top/manga?type=novel&limit=6");
-      renderMangaGrid(document.getElementById("topNovelsGrid"), novels);
-    } catch (e) {
-      const fallbackList = window.FALLBACK_MANGA_CATALOG || [];
-      renderMangaGrid(document.getElementById("topNovelsGrid"), fallbackList.filter(m => m.type === "Novel"));
-    }
+    const fallbackList = window.FALLBACK_MANGA_CATALOG || [];
+    renderMangaGrid(
+      document.getElementById("popularMangaGrid"),
+      popRes.status === "fulfilled" ? popRes.value : fallbackList.filter(m => m.type === "Manga")
+    );
+    renderMangaGrid(
+      document.getElementById("topNovelsGrid"),
+      novelRes.status === "fulfilled" ? novelRes.value : fallbackList.filter(m => m.type === "Novel")
+    );
   }
 
   function renderMangaGrid(container, list) {
@@ -170,10 +178,10 @@ function escapeHtml(text) {
       card.className = "anime-card";
       
       const title = manga.title_english || manga.title || "Manga Title";
-      const score = manga.score || "N/A";
-      const chapters = manga.chapters ? `${manga.chapters} chs` : "Ongoing";
-      const type = manga.type || "Manga";
-      const imgUrl = manga.images?.jpg?.large_image_url || manga.images?.jpg?.image_url || window.DEFAULT_POSTER_SVG;
+      const score = escapeHtml(String(manga.score || "N/A"));
+      const chapters = manga.chapters ? `${escapeHtml(String(manga.chapters))} chs` : "Ongoing";
+      const type = escapeHtml(String(manga.type || "Manga"));
+      const imgUrl = escapeHtml(manga.images?.jpg?.large_image_url || manga.images?.jpg?.image_url || window.DEFAULT_POSTER_SVG);
       const targetUrl = manga.url || `https://myanimelist.net/manga/${manga.mal_id || 13}`;
 
       card.innerHTML = `
@@ -191,7 +199,7 @@ function escapeHtml(text) {
         </div>
       `;
       // Safe manga card redirect to official MAL page
-      card.onclick = () => window.open(targetUrl, "_blank");
+      card.onclick = () => window.open(targetUrl, "_blank", "noopener,noreferrer");
       container.appendChild(card);
     });
   }

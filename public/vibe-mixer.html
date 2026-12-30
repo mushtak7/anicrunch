@@ -223,11 +223,12 @@
 
 <script src="/script.js" defer></script>
 <script>
-  // Global Error Catcher for real-time diagnostic reporting on PC/Mobile
+  // Scoped error logger (ignores noisy third-party script errors like AdSense)
   window.onerror = function(msg, url, line, col, error) {
+    if (url && !url.startsWith(window.location.origin)) return false;
     console.error("AniCrunch Vibe Mixer Runtime Exception Caught:", msg, "at line", line, "col", col);
     if (typeof showToast === 'function') {
-      showToast(`Exception: ${msg} (Line ${line}:${col})`, 'error');
+      showToast(`Error: ${msg}`, 'error');
     }
     return false;
   };

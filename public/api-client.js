@@ -11,18 +11,22 @@
   // Global cache configuration
   const CACHE_TTL = 15 * 60 * 1000; // 15 minutes fresh
   const STALE_TTL = 24 * 60 * 60 * 1000; // 24 hours usable stale
+  const MAX_MEM_CACHE = 200;
+  const MAX_LS_CACHE = 60;
   const memoryCache = new Map();
 
-  // One-time cleanup: remove stale fallback-poisoned schedule cache entries
+  // One-time cleanup: purge old fallback-poisoned schedule entries & stubbed /anime/:id entries lacking `url`
   try {
-    const CACHE_CLEANUP_KEY = 'anicrunch_cache_cleanup_v3';
+    const CACHE_CLEANUP_KEY = 'anicrunch_cache_cleanup_v4';
     if (!localStorage.getItem(CACHE_CLEANUP_KEY)) {
       Object.keys(localStorage).forEach(key => {
         if (key.startsWith('anicrunch_cache_')) {
           try {
             const parsed = JSON.parse(localStorage.getItem(key));
-            const items = parsed?.data?.data;
-            if (Array.isArray(items) && items.length > 0 && !items[0].broadcast && key.includes('schedules')) {
+            const payload = parsed?.data?.data;
+            const isPoisonedSchedule = Array.isArray(payload) && payload.length > 0 && !payload[0].broadcast && key.includes('schedules');
+            const isStubbedAnime = payload && !Array.isArray(payload) && /\/anime\/\d+$/.test(key) && !payload.url;
+            if (isPoisonedSchedule || isStubbedAnime || parsed?.data?.isFallback) {
               localStorage.removeItem(key);
             }
           } catch (_) {
@@ -89,7 +93,7 @@
       },
       {
         mal_id: 53879,
-        title: "Kamonohashi Ron no Shinan Kenshuu 2nd Season",
+        title: "Kamonohashi Ron no Kindan Suiri 2nd Season",
         title_english: "Ron Kamonohashi's Forbidden Deductions Season 2",
         score: 7.45,
         type: "TV",
@@ -103,7 +107,7 @@
     tuesday: [
       {
         mal_id: 55855,
-        title: "Gisaengryeong",
+        title: "Gimai Seikatsu",
         title_english: "Days with My Stepsister",
         score: 7.58,
         type: "TV",
@@ -129,7 +133,7 @@
       },
       {
         mal_id: 54744,
-        title: "Tokidoki Bosotto Russia-go de Derechanu Tonari no Alya-san",
+        title: "Tokidoki Bosotto Russia-go de Dereru Tonari no Alya-san",
         title_english: "Alya Sometimes Hides Her Feelings in Russian",
         score: 7.84,
         type: "TV",
@@ -155,8 +159,8 @@
       },
       {
         mal_id: 54855,
-        title: "Senpai wa Otonoko",
-        title_english: "Senpai is an Otonokonoko",
+        title: "Senpai wa Otokonoko",
+        title_english: "Senpai is an Otokonoko",
         score: 7.55,
         type: "TV",
         status: "Currently Airing",
@@ -206,7 +210,7 @@
       },
       {
         mal_id: 52588,
-        title: "Kaijuu 8-dou",
+        title: "Kaijuu 8-gou",
         title_english: "Kaiju No. 8",
         score: 8.35,
         type: "TV",
@@ -449,7 +453,7 @@
       episodes: 13,
       status: "Finished Airing",
       synopsis: "Seven magi summon heroic spirits to wage a clandestine war for the omnipotent Holy Grail in Fuyuki City.",
-      images: { jpg: { large_image_url: "https://cdn.myanimelist.net/images/anime/2/73862l.jpg", image_url: "https://cdn.myanimelist.net/images/anime/1522/118151.jpg" } },
+      images: { jpg: { large_image_url: "https://cdn.myanimelist.net/images/anime/1522/118151l.jpg", image_url: "https://cdn.myanimelist.net/images/anime/1522/118151.jpg" } },
       genres: [{ mal_id: 1, name: "Action" }, { mal_id: 10, name: "Fantasy" }, { mal_id: 37, name: "Supernatural" }]
     },
     {
@@ -467,31 +471,38 @@
     },
     {
       mal_id: 40748,
-      title: "Jujutsu Kaisen 2nd Season",
-      title_english: "Jujutsu Kaisen Season 2",
-      score: 8.82,
-      year: 2023,
+      title: "Jujutsu Kaisen",
+      title_english: "Jujutsu Kaisen",
+      score: 8.61,
+      year: 2020,
       type: "TV",
-      episodes: 23,
+      episodes: 24,
       status: "Finished Airing",
-      synopsis: "Satoru Gojo and Suguru Geto take on a mission protecting the Star Plasma Vessel.",
-      images: { jpg: { large_image_url: "https://cdn.myanimelist.net/images/anime/1792/138022l.jpg", image_url: "https://cdn.myanimelist.net/images/anime/1792/138022.jpg" } },
-      genres: [{ mal_id: 1, name: "Action" }, { mal_id: 37, name: "Supernatural" }]
+      synopsis: "Idly indulging in baseless paranormal activities with the Occult Club, high schooler Yuuji Itadori swallows a cursed finger and becomes the host of Ryomen Sukuna.",
+      images: { jpg: { large_image_url: "https://cdn.myanimelist.net/images/anime/1171/109222l.jpg", image_url: "https://cdn.myanimelist.net/images/anime/1171/109222.jpg" } },
+      genres: [{ mal_id: 1, name: "Action" }, { mal_id: 10, name: "Fantasy" }, { mal_id: 37, name: "Supernatural" }]
     },
     {
       mal_id: 52299,
-      title: "Ore dake Hairu Kakushi Dungeon",
+      title: "Ore dake Level Up na Ken",
       title_english: "Solo Leveling",
-      score: 8.51,
+      score: 8.31,
       year: 2024,
       type: "TV",
       episodes: 12,
       status: "Finished Airing",
-      synopsis: "Sung Jinwoo awakens as a player who can level up endlessly.",
-      images: { jpg: { large_image_url: "https://cdn.myanimelist.net/images/anime/1816/141870l.jpg", image_url: "https://cdn.myanimelist.net/images/anime/1816/141870.jpg" } },
+      synopsis: "In a world of hunters and dungeons, the weakest E-rank hunter Sung Jinwoo awakens as a player who can level up endlessly.",
+      images: { jpg: { large_image_url: "https://cdn.myanimelist.net/images/anime/1917/141019l.jpg", image_url: "https://cdn.myanimelist.net/images/anime/1917/141019.jpg" } },
       genres: [{ mal_id: 1, name: "Action" }, { mal_id: 10, name: "Fantasy" }]
     }
   ];
+
+  // Ensure every fallback catalog item carries a valid MAL URL
+  FALLBACK_ANIME_CATALOG.forEach(item => {
+    if (!item.url && item.mal_id) {
+      item.url = `https://myanimelist.net/anime/${item.mal_id}`;
+    }
+  });
 
   const FALLBACK_MANGA_CATALOG = [
     {
@@ -539,7 +550,7 @@
       images: { jpg: { large_image_url: "https://cdn.myanimelist.net/images/manga/2/171872l.jpg", image_url: "https://cdn.myanimelist.net/images/manga/2/171872.jpg" } }
     },
     {
-      mal_id: 44347,
+      mal_id: 116778,
       title: "Chainsaw Man",
       title_english: "Chainsaw Man",
       score: 8.52,
@@ -559,6 +570,42 @@
       url: "https://myanimelist.net/manga/23390/Shingeki_no_Kyojin",
       synopsis: "Hundreds of years ago, terrifying creatures which resembled humans appeared.",
       images: { jpg: { large_image_url: "https://cdn.myanimelist.net/images/manga/2/37846l.jpg", image_url: "https://cdn.myanimelist.net/images/manga/2/37846.jpg" } }
+    },
+    {
+      mal_id: 55215,
+      title: "Utsuro no Hako to Zero no Maria",
+      title_english: "The Empty Box and Zeroth Maria",
+      score: 8.85,
+      type: "Novel",
+      url: "https://myanimelist.net/manga/55215/Utsuro_no_Hako_to_Zero_no_Maria",
+      synopsis: "Kazuki Hoshino values his ordinary everyday life until a mysterious transfer student threatens to break it."
+    },
+    {
+      mal_id: 14893,
+      title: "Monogatari Series: First Season",
+      title_english: "Monogatari Series: First Season",
+      score: 8.8,
+      type: "Novel",
+      url: "https://myanimelist.net/manga/14893/Monogatari_Series__First_Season",
+      synopsis: "Koyomi Araragi helps classmates afflicted by supernatural oddities."
+    },
+    {
+      mal_id: 70261,
+      title: "Mushoku Tensei: Isekai Ittara Honki Dasu",
+      title_english: "Mushoku Tensei: Jobless Reincarnation",
+      score: 8.75,
+      type: "Novel",
+      url: "https://myanimelist.net/manga/70261/Mushoku_Tensei__Isekai_Ittara_Honki_Dasu",
+      synopsis: "Reincarnated into a world of magic, a man vows to live his second life to the fullest."
+    },
+    {
+      mal_id: 104031,
+      title: "86",
+      title_english: "86 -Eighty Six-",
+      score: 8.65,
+      type: "Novel",
+      url: "https://myanimelist.net/manga/104031/86",
+      synopsis: "Behind the Republic of San Magnolia's unmanned war machine lies a secret squad of forgotten pilots."
     }
   ];
 
@@ -588,13 +635,12 @@
 
   const FALLBACK_TRENDING_CATALOG = FALLBACK_ANIME_CATALOG.slice(0, 10);
 
-  // Dual-Lane Request Scheduler (Critical vs Background)
-  let criticalQueue = Promise.resolve();
-  let backgroundQueue = Promise.resolve();
-  const CRITICAL_INTERVAL = 180; // ms
-  const BACKGROUND_INTERVAL = 240; // ms
-  let lastCriticalTime = 0;
-  let lastBackgroundTime = 0;
+  // Single Shared Priority-Aware Request Scheduler (strictly <= 2.8 req/s for Jikan)
+  const pendingCritical = [];
+  const pendingBackground = [];
+  const MIN_REQUEST_INTERVAL = 350; // ms between ALL outgoing Jikan requests combined
+  let lastRequestTime = 0;
+  let schedulerRunning = false;
 
   // Circuit breaker state (tracks direct upstream failures only)
   let consecutiveUpstreamFailures = 0;
@@ -628,6 +674,10 @@
       const raw = localStorage.getItem(getCacheKey(url));
       if (raw) {
         const parsed = JSON.parse(raw);
+        if (parsed?.data?.isFallback) {
+          localStorage.removeItem(getCacheKey(url));
+          return null;
+        }
         const isFresh = parsed.expires > Date.now();
         const isUsableStale = (Date.now() - (parsed.timestamp || (parsed.expires - CACHE_TTL))) < STALE_TTL;
         if (isFresh) {
@@ -643,14 +693,59 @@
     return null;
   }
 
+  function evictOldestLocalStorageCache() {
+    try {
+      const entries = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith('anicrunch_cache_')) {
+          try {
+            const parsed = JSON.parse(localStorage.getItem(key));
+            entries.push({ key, ts: parsed?.timestamp || 0 });
+          } catch (_) {
+            entries.push({ key, ts: 0 });
+          }
+        }
+      }
+      if (entries.length <= MAX_LS_CACHE) return;
+      entries.sort((a, b) => a.ts - b.ts);
+      const removeCount = entries.length - MAX_LS_CACHE;
+      for (let i = 0; i < removeCount; i++) {
+        localStorage.removeItem(entries[i].key);
+      }
+    } catch (_) {}
+  }
+
+  function hasCacheableData(url, data) {
+    if (!data || data.isFallback || !data.data) return false;
+    if (/\/random(\/|$)/i.test(url)) return false;
+    if (Array.isArray(data.data)) return data.data.length > 0;
+    return typeof data.data === 'object' && Object.keys(data.data).length > 0;
+  }
+
   function saveToCache(url, data) {
-    if (!data || !data.data || data.isFallback) return;
+    if (!hasCacheableData(url, data)) return;
+    const normalized = normalizeResponse(data);
     const now = Date.now();
-    const item = { data, timestamp: now, expires: now + CACHE_TTL };
+    const item = { data: normalized, timestamp: now, expires: now + CACHE_TTL };
+
+    if (memoryCache.has(url)) memoryCache.delete(url);
     memoryCache.set(url, item);
+    while (memoryCache.size > MAX_MEM_CACHE) {
+      const oldestKey = memoryCache.keys().next().value;
+      memoryCache.delete(oldestKey);
+    }
+
     try {
       localStorage.setItem(getCacheKey(url), JSON.stringify(item));
-    } catch (_) {}
+      evictOldestLocalStorageCache();
+    } catch (_) {
+      // Quota exceeded — evict oldest entries and retry once
+      try {
+        evictOldestLocalStorageCache();
+        localStorage.setItem(getCacheKey(url), JSON.stringify(item));
+      } catch (__) {}
+    }
   }
 
   const DUB_LICENSORS = [
@@ -684,8 +779,9 @@
           const baseUrl = img.image_url || img.large_image_url || img.small_image_url;
           if (baseUrl) {
             if (!img.image_url) img.image_url = baseUrl;
-            if (!img.small_image_url) img.small_image_url = baseUrl.replace(/(\.\w+)$/, 't$1');
-            if (!img.large_image_url) img.large_image_url = baseUrl.replace(/(\.\w+)$/, 'l$1');
+            const stem = baseUrl.replace(/[tl]?(\.\w+)(\?.*)?$/, '$1$2');
+            if (!img.small_image_url) img.small_image_url = stem.replace(/(\.\w+)(\?.*)?$/, 't$1$2');
+            if (!img.large_image_url) img.large_image_url = stem.replace(/(\.\w+)(\?.*)?$/, 'l$1$2');
           }
         }
       });
@@ -720,14 +816,8 @@
   }
 
   function proxyImageUrl(url) {
-    if (!url || typeof url !== 'string') return url;
-    if (!url.includes('cdn.myanimelist.net')) return url;
-    try {
-      const apiBase = (typeof window !== 'undefined' && window.API_BASE) ? window.API_BASE : '';
-      return `${apiBase || window.location.origin}/api/jikan/proxy/image?url=${encodeURIComponent(url)}`;
-    } catch (_) {
-      return url;
-    }
+    // MAL CDN images load directly; backend has no /api/jikan/proxy/image route
+    return url;
   }
 
   function safeSrcset(images, format = 'jpg') {
@@ -743,19 +833,46 @@
   function getFallbackResponse(url) {
     const lowerUrl = url.toLowerCase();
 
+    // Random anime lookup expects a SINGLE object, never an array
+    if (lowerUrl.includes("/random/anime")) {
+      const pick = FALLBACK_ANIME_CATALOG[Math.floor(Math.random() * FALLBACK_ANIME_CATALOG.length)];
+      return { data: pick || null, isFallback: true };
+    }
+    if (lowerUrl.includes("/random/manga")) {
+      const pick = FALLBACK_MANGA_CATALOG[Math.floor(Math.random() * FALLBACK_MANGA_CATALOG.length)];
+      return { data: pick || null, isFallback: true };
+    }
+
     // Single anime lookup by ID (e.g. /anime/9253 or /anime/5114)
     const animeIdMatch = url.match(/\/anime\/(\d+)(?:\/|$|\?)/);
     if (animeIdMatch && !url.includes('/characters') && !url.includes('/recommendations') && !url.includes('/streaming') && !url.includes('/episodes')) {
       const targetId = parseInt(animeIdMatch[1], 10);
       const match = FALLBACK_ANIME_CATALOG.find(a => a.mal_id === targetId);
-      if (match) return { data: match, isFallback: true };
+      return { data: match || null, isFallback: true };
+    }
+
+    if (animeIdMatch && (url.includes("/characters") || url.includes("/recommendations") || url.includes("/streaming") || url.includes("/episodes"))) {
+      return { data: [], pagination: { has_next_page: false }, isFallback: true };
     }
 
     if (lowerUrl.includes("/manga")) {
+      const novels = FALLBACK_MANGA_CATALOG.filter(m => m.type === "Novel");
+      const mangas = FALLBACK_MANGA_CATALOG.filter(m => m.type === "Manga");
       if (lowerUrl.includes("type=novel")) {
-        return { data: FALLBACK_MANGA_CATALOG.filter(m => m.type === "Novel"), pagination: { has_next_page: false }, isFallback: true };
+        return { data: novels, pagination: { has_next_page: false }, isFallback: true };
       }
-      return { data: FALLBACK_MANGA_CATALOG, pagination: { has_next_page: false }, isFallback: true };
+      if (lowerUrl.includes("q=")) {
+        const qMatch = url.match(/q=([^&]+)/);
+        if (qMatch) {
+          const queryStr = decodeURIComponent(qMatch[1]).toLowerCase();
+          const filtered = FALLBACK_MANGA_CATALOG.filter(m =>
+            (m.title && m.title.toLowerCase().includes(queryStr)) ||
+            (m.title_english && m.title_english.toLowerCase().includes(queryStr))
+          );
+          return { data: filtered, pagination: { has_next_page: false }, isFallback: true };
+        }
+      }
+      return { data: mangas.length ? mangas : FALLBACK_MANGA_CATALOG, pagination: { has_next_page: false }, isFallback: true };
     }
 
     if (lowerUrl.includes("/reviews")) {
@@ -775,10 +892,6 @@
       return { data: FALLBACK_TRENDING_CATALOG, pagination: { has_next_page: false }, isFallback: true };
     }
 
-    if (animeIdMatch && (url.includes("/characters") || url.includes("/recommendations") || url.includes("/streaming") || url.includes("/episodes"))) {
-      return { data: [], pagination: { has_next_page: false }, isFallback: true };
-    }
-
     if (lowerUrl.includes("q=")) {
       const qMatch = url.match(/q=([^&]+)/);
       if (qMatch) {
@@ -788,40 +901,46 @@
           (a.title_english && a.title_english.toLowerCase().includes(queryStr)) ||
           (a.synopsis && a.synopsis.toLowerCase().includes(queryStr))
         );
-        return { data: filtered.length > 0 ? filtered : FALLBACK_ANIME_CATALOG, pagination: { has_next_page: false }, isFallback: true };
+        return { data: filtered, pagination: { has_next_page: false }, isFallback: true };
       }
     }
 
     return { data: FALLBACK_ANIME_CATALOG, pagination: { has_next_page: false }, isFallback: true };
   }
 
-  // Dual-lane prioritized scheduler
+  // Single priority-aware scheduler (never exceeds Jikan's 3 req/s rate limit)
+  async function drainScheduler() {
+    if (schedulerRunning) return;
+    schedulerRunning = true;
+    try {
+      while (pendingCritical.length > 0 || pendingBackground.length > 0) {
+        const task = pendingCritical.length > 0 ? pendingCritical.shift() : pendingBackground.shift();
+        const elapsed = Date.now() - lastRequestTime;
+        if (elapsed < MIN_REQUEST_INTERVAL) {
+          await delay(MIN_REQUEST_INTERVAL - elapsed);
+        }
+        lastRequestTime = Date.now();
+        // Run request without blocking the next slot behind timeouts/retries
+        task.run();
+      }
+    } finally {
+      schedulerRunning = false;
+    }
+  }
+
   function throttledFetchLane(fetchFn, priority = 'background') {
     return new Promise((resolve, reject) => {
-      const isCritical = priority === 'critical';
-      const laneQueue = isCritical ? criticalQueue : backgroundQueue;
-      const interval = isCritical ? CRITICAL_INTERVAL : BACKGROUND_INTERVAL;
-
-      const next = laneQueue.catch(() => {}).then(async () => {
-        const now = Date.now();
-        const lastTime = isCritical ? lastCriticalTime : lastBackgroundTime;
-        const elapsed = now - lastTime;
-        if (elapsed < interval) {
-          await delay(interval - elapsed);
+      const task = {
+        run: () => {
+          Promise.resolve()
+            .then(fetchFn)
+            .then(resolve)
+            .catch(reject);
         }
-        if (isCritical) lastCriticalTime = Date.now();
-        else lastBackgroundTime = Date.now();
-
-        try {
-          const result = await fetchFn();
-          resolve(result);
-        } catch (err) {
-          reject(err);
-        }
-      }).catch(reject);
-
-      if (isCritical) criticalQueue = next;
-      else backgroundQueue = next;
+      };
+      if (priority === 'critical') pendingCritical.push(task);
+      else pendingBackground.push(task);
+      drainScheduler();
     });
   }
 
@@ -829,24 +948,38 @@
     let lastError = null;
 
     for (let attempt = 0; attempt < maxRetries; attempt++) {
-      try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), options.timeout || 6000);
+      const controller = new AbortController();
+      const timeoutMs = options.timeout || 6500;
+      const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+      const onExternalAbort = () => controller.abort();
+      if (options.signal) {
+        if (options.signal.aborted) {
+          clearTimeout(timeoutId);
+          const abortErr = new Error('Aborted');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
+        options.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
 
+      try {
         const response = await fetch(url, {
-          signal: options.signal || controller.signal,
+          signal: controller.signal,
           headers: { "Accept": "application/json", ...(options.headers || {}) }
         });
-        clearTimeout(timeoutId);
 
         if (response.ok) {
-          consecutiveUpstreamFailures = 0;
+          if (url.includes('api.jikan.moe')) consecutiveUpstreamFailures = 0;
           return response;
+        }
+
+        if (response.status === 404) {
+          return response; // Definitive not found; do not retry
         }
 
         if (response.status === 429) {
           const retryAfter = parseInt(response.headers.get('Retry-After') || '1', 10);
-          const backoffMs = Math.min(retryAfter * 1000, 4000);
+          const backoffMs = Math.min(Math.max(retryAfter, 1) * 1000, 4000);
           if (attempt < maxRetries - 1) {
             await delay(backoffMs);
             continue;
@@ -863,9 +996,17 @@
         lastError.response = response;
       } catch (err) {
         lastError = err;
+        if (err && err.name === 'AbortError' && options.signal && options.signal.aborted) {
+          throw err;
+        }
         if (attempt < maxRetries - 1) {
           await delay(Math.pow(2, attempt) * 600);
           continue;
+        }
+      } finally {
+        clearTimeout(timeoutId);
+        if (options.signal) {
+          options.signal.removeEventListener('abort', onExternalAbort);
         }
       }
     }
@@ -889,58 +1030,54 @@
     return true;
   }
 
+  function buildProxyUrl(url) {
+    const apiBase = (typeof window !== 'undefined' && typeof window.API_BASE === 'string') ? window.API_BASE : '';
+    const jikanPath = url.replace('https://api.jikan.moe/v4/', '');
+    return apiBase ? `${apiBase}/api/jikan/${jikanPath}` : `/api/jikan/${jikanPath}`;
+  }
+
   /**
-   * Main Safe Jikan Fetch with Instant Cache Return, Priority Queueing & Fallbacks
+   * Main Safe Jikan Fetch with Cache-First SWR, Shared Rate Limiter & Resilient Fallbacks
    */
   async function safeJikanFetch(url, options = {}) {
     const priority = options.priority || 'background';
+    const isRandom = /\/random(\/|$)/i.test(url);
 
-    // 1. Instant Cache Return (Stale-While-Revalidate)
-    const cached = getFromCache(url);
-    if (cached) {
-      // If fresh, return immediately
-      if (!cached.isStale) {
+    // 1. Instant Cache Return (Stale-While-Revalidate) — never cache random endpoints
+    if (!isRandom) {
+      const cached = getFromCache(url);
+      if (cached) {
+        if (!cached.isStale) {
+          return normalizeResponse(cached.data);
+        }
+        revalidateInBackground(url, options).catch(() => {});
         return normalizeResponse(cached.data);
       }
-      // If stale, return immediately AND trigger background revalidation
-      revalidateInBackground(url, options).catch(() => {});
-      return normalizeResponse(cached.data);
     }
 
-    // 2. Fast check: Curated Single-Item Fallback dataset (Instant 0ms resolution)
-    const animeIdMatch = url.match(/\/anime\/(\d+)(?:\/|$|\?)/);
-    if (animeIdMatch && !url.includes('/characters') && !url.includes('/recommendations') && !url.includes('/streaming') && !url.includes('/episodes')) {
-      const targetId = parseInt(animeIdMatch[1], 10);
-      const match = FALLBACK_ANIME_CATALOG.find(a => a.mal_id === targetId);
-      if (match) {
-        const formatted = { data: match, isFallback: false };
-        saveToCache(url, formatted);
-        return normalizeResponse(formatted);
-      }
-    }
-
-    // 3. Request Deduplication: return existing in-flight promise if URL matches
-    if (inflightRequests.has(url)) {
+    // 2. Request Deduplication (skip for random so every spin gets a fresh title)
+    if (!isRandom && inflightRequests.has(url)) {
       return inflightRequests.get(url);
     }
 
+    const directRetries = Math.max(1, Math.min(options.retries || 2, 3));
+
     const fetchPromise = (async () => {
       try {
-        // 4. Try backend proxy if API_BASE is configured or on same origin
-        const apiBase = (typeof window !== 'undefined' && window.API_BASE) ? window.API_BASE : '';
-        const jikanPath = url.replace('https://api.jikan.moe/v4/', '');
-        const proxyUrl = apiBase ? `${apiBase}/api/jikan/${jikanPath}` : `${window.location.origin}/api/jikan/${jikanPath}`;
-
+        // 3. Try same-origin / configured backend proxy first
+        const proxyUrl = buildProxyUrl(url);
         let proxySucceeded = false;
-        if (apiBase || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') {
+
+        if (typeof window !== 'undefined' && window.location && window.location.protocol !== 'file:') {
           try {
-            const proxyResponse = await throttledFetchLane(
-              () => fetchWithRetry(proxyUrl, { ...options, timeout: 5000 }, 1),
-              priority
-            );
+            const proxyResponse = await fetchWithRetry(proxyUrl, { ...options, timeout: 5500 }, 1);
+            if (proxyResponse && proxyResponse.status === 404) {
+              proxySucceeded = true;
+              return { data: null, pagination: { has_next_page: false }, status: 404 };
+            }
             if (proxyResponse && proxyResponse.ok) {
               const json = await proxyResponse.json();
-              if (json && json.data && (Array.isArray(json.data) ? json.data.length > 0 : true)) {
+              if (json && !json.isFallback && json.data !== undefined) {
                 const formatted = {
                   data: json.data,
                   pagination: json.pagination || { has_next_page: false }
@@ -950,58 +1087,73 @@
                 return normalizeResponse(formatted);
               }
             }
-          } catch (_) {
-            // Fall through immediately to direct Jikan without re-delaying
+          } catch (err) {
+            if (err && err.name === 'AbortError' && options.signal && options.signal.aborted) {
+              throw err;
+            }
+            // Fall through to direct Jikan API
           }
         }
 
-        // 5. Direct Jikan API (unless upstream circuit breaker is active)
+        // 4. Direct Jikan API via shared rate-limited scheduler
         if (!proxySucceeded && !isCircuitBreakerOpen()) {
           try {
             const directResponse = await throttledFetchLane(
-              () => fetchWithRetry(url, { ...options, timeout: 7000 }, 2),
+              () => fetchWithRetry(url, { ...options, timeout: 7000 }, directRetries),
               priority
             );
+            if (directResponse && directResponse.status === 404) {
+              return { data: null, pagination: { has_next_page: false }, status: 404 };
+            }
             if (directResponse && directResponse.ok) {
               const json = await directResponse.json();
               const formatted = {
-                data: json.data || [],
+                data: json.data !== undefined ? json.data : [],
                 pagination: json.pagination || { has_next_page: false }
               };
-              if (formatted.data && (Array.isArray(formatted.data) ? formatted.data.length > 0 : true)) {
-                saveToCache(url, formatted);
-              }
+              saveToCache(url, formatted);
               return normalizeResponse(formatted);
             }
-          } catch (_) {
-            // Direct Jikan also failed — fall through to fallbacks
+          } catch (err) {
+            if (err && err.name === 'AbortError' && options.signal && options.signal.aborted) {
+              throw err;
+            }
           }
         }
 
-        // 6. Last resort: high-fidelity offline fallback dataset
+        // 5. Last resort: offline fallback dataset (marked isFallback: true, never cached)
         const fallback = getFallbackResponse(url);
         return normalizeResponse(fallback);
 
       } finally {
-        inflightRequests.delete(url);
+        if (!isRandom) inflightRequests.delete(url);
       }
     })();
 
-    inflightRequests.set(url, fetchPromise);
+    if (!isRandom) inflightRequests.set(url, fetchPromise);
     return fetchPromise;
   }
 
   async function revalidateInBackground(url, options) {
-    if (inflightRequests.has(url)) return;
+    if (inflightRequests.has(url) || /\/random(\/|$)/i.test(url)) return;
     try {
-      const res = await throttledFetchLane(
-        () => fetchWithRetry(url, { ...options, timeout: 6000 }, 1),
-        'background'
-      );
+      const proxyUrl = buildProxyUrl(url);
+      let res = null;
+      if (typeof window !== 'undefined' && window.location && window.location.protocol !== 'file:') {
+        res = await fetchWithRetry(proxyUrl, { ...options, timeout: 6000 }, 1).catch(() => null);
+      }
+      if (!res || !res.ok) {
+        if (isCircuitBreakerOpen()) return;
+        res = await throttledFetchLane(
+          () => fetchWithRetry(url, { ...options, timeout: 6000 }, 1),
+          'background'
+        );
+      }
       if (res && res.ok) {
         const json = await res.json();
-        if (json && json.data) {
-          saveToCache(url, { data: json.data, pagination: json.pagination || { has_next_page: false } });
+        const formatted = { data: json?.data, pagination: json?.pagination || { has_next_page: false } };
+        if (!json?.isFallback && hasCacheableData(url, formatted)) {
+          saveToCache(url, formatted);
         }
       }
     } catch (_) {}

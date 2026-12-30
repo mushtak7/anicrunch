@@ -54,8 +54,8 @@ const curatedLists = {
 
   hiddenGems: [
     { id: 48849, note: "Abstract storytelling that demands attention." },
-    { id: 6211, note: "Character-driven sports anime with unique art." },
-    { id: 387, note: "Atmospheric and philosophical sci-fi." },
+    { id: 6211, note: "A gripping, human survival drama set during a devastating Tokyo earthquake." },
+    { id: 387, note: "Quiet, atmospheric fantasy exploring memory, guilt, and forgiveness." },
     { id: 457, note: "Slow, reflective, and deeply calming." }
   ],
 
@@ -212,34 +212,49 @@ function renderLoadMoreButton(container, onClick) {
 // =====================
 // FETCH (Smart Dual-Lane & Cache-First)
 // =====================
-async function fetchWithRetry(url, retries = 2, backoff = 800, priority = 'background') {
+async function fetchWithMeta(url, retries = 2, priority = 'background', signal = null) {
   if (typeof window.safeJikanFetch === 'function') {
-    const res = await window.safeJikanFetch(url, { retries, priority });
-    if (res && res.data) {
-      return res.data;
+    const res = await window.safeJikanFetch(url, { retries, priority, signal });
+    if (res && typeof res === 'object' && 'data' in res) {
+      return {
+        data: res.data,
+        pagination: res.pagination || { has_next_page: false },
+        isFallback: Boolean(res.isFallback)
+      };
     }
   }
 
   const cached = getCached(url);
-  if (cached && cached.length > 0) return cached;
+  if (cached) return { data: cached, pagination: { has_next_page: false }, isFallback: false };
 
   try {
-    const res = await fetch(url);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 7000);
+    const res = await fetch(url, { signal: signal || controller.signal });
+    clearTimeout(timer);
     if (res.ok) {
       const json = await res.json();
-      const data = json.data || [];
-      if (Array.isArray(data) && data.length > 0) {
-        cacheResponse(url, data);
-        return data;
-      }
+      const data = json.data !== undefined ? json.data : [];
+      if (Array.isArray(data) && data.length > 0) cacheResponse(url, data);
+      return { data, pagination: json.pagination || { has_next_page: false }, isFallback: false };
     }
-  } catch (e) {}
-
-  // High-availability fallback data
-  if (url.includes("top/anime") || url.includes("airing")) {
-    return window.FALLBACK_TRENDING_CATALOG || window.FALLBACK_ANIME_CATALOG || [];
+  } catch (e) {
+    if (e && e.name === 'AbortError' && signal && signal.aborted) throw e;
   }
-  return window.FALLBACK_ANIME_CATALOG || [];
+
+  if (url.includes("/random/anime")) {
+    const list = window.FALLBACK_ANIME_CATALOG || [];
+    return { data: list[Math.floor(Math.random() * list.length)] || null, pagination: { has_next_page: false }, isFallback: true };
+  }
+  if (url.includes("top/anime") || url.includes("airing")) {
+    return { data: window.FALLBACK_TRENDING_CATALOG || window.FALLBACK_ANIME_CATALOG || [], pagination: { has_next_page: false }, isFallback: true };
+  }
+  return { data: window.FALLBACK_ANIME_CATALOG || [], pagination: { has_next_page: false }, isFallback: true };
+}
+
+async function fetchWithRetry(url, retries = 2, backoff = 800, priority = 'background') {
+  const res = await fetchWithMeta(url, retries, priority);
+  return res.data;
 }
 
 // =====================
@@ -292,18 +307,20 @@ function createCard(anime, options = {}) {
   div.setAttribute('aria-label', `View details for ${getTitle(anime)}`);
   
   const imgObj = anime.images?.jpg || anime.images?.webp || {};
-  const posterUrl = imgObj.large_image_url || imgObj.image_url || imgObj.small_image_url || anime.imgUrl || window.DEFAULT_POSTER_SVG;
+  const rawPoster = imgObj.large_image_url || imgObj.image_url || imgObj.small_image_url || anime.imgUrl || window.DEFAULT_POSTER_SVG;
+  const posterUrl = escapeHtml(rawPoster);
 
   const title = getTitle(anime);
-  const score = anime.score || 'N/A';
-  const year = anime.year || 'Unknown';
-  const type = anime.type || 'TV';
+  const score = escapeHtml(String(anime.score || 'N/A'));
+  const year = escapeHtml(String(anime.year || 'Unknown'));
+  const type = escapeHtml(String(anime.type || 'TV'));
+  const loadingAttr = options.disableLazy ? 'eager' : 'lazy';
   
   div.innerHTML = `
     <div class="anime-card-poster">
       <img src="${posterUrl}" 
            alt="${escapeHtml(title)}" 
-           loading="lazy"
+           loading="${loadingAttr}"
            onerror="handleImageError(this)">
       <div class="anime-card-overlay">
         <button class="anime-card-play-btn" aria-label="Play"></button>
@@ -322,7 +339,7 @@ function createCard(anime, options = {}) {
       ${anime.genres && anime.genres.length > 0 ? `
         <div class="anime-card-genres">
           ${anime.genres.slice(0, 2).map(g => `
-            <span class="anime-card-genre-tag">${g.name}</span>
+            <span class="anime-card-genre-tag">${escapeHtml(g.name || '')}</span>
           `).join('')}
         </div>
       ` : ''}
@@ -357,9 +374,9 @@ function createEpisodeCard(entry, episode) {
   div.setAttribute('aria-label', `View ${displayTitle} - ${episode.title || 'Airing Episode'}`);
 
   const img = entry.images?.jpg || {};
-  const imgUrl = img.large_image_url || img.image_url || '/favicon.png';
+  const imgUrl = escapeHtml(img.large_image_url || img.image_url || window.DEFAULT_POSTER_SVG);
   const isEp1 = episode.mal_id === 1;
-  const epText = (episode.mal_id && episode.mal_id !== '?') ? `EP ${episode.mal_id}` : 'AIRING';
+  const epText = (episode.mal_id && episode.mal_id !== '?' && episode.mal_id !== 'AIRING') ? `EP ${escapeHtml(String(episode.mal_id))}` : 'AIRING';
 
   div.innerHTML = `
     <div class="episode-card-poster">
@@ -368,7 +385,7 @@ function createEpisodeCard(entry, episode) {
     </div>
     <div class="episode-card-content">
       <h3>${escapeHtml(displayTitle)}</h3>
-      <span class="episode-title">${episode.title || 'Broadcast Today'}</span>
+      <span class="episode-title">${escapeHtml(episode.title || 'Broadcast Today')}</span>
     </div>
   `;
 
@@ -475,7 +492,7 @@ const HeroCarousel = {
       // Set data attribute for ID
       slide.dataset.malId = anime.mal_id;
 
-      // Image - Clear and sharp, no blur
+      // Image - load slide 0 immediately (LCP), defer other slides until activated
       const img = slide.querySelector('.hero-bg');
       if (img) {
         const imageUrl = anime.images?.jpg?.large_image_url || anime.images?.jpg?.image_url || '';
@@ -483,16 +500,16 @@ const HeroCarousel = {
         // Clear any hardcoded srcset/sizes to prevent stale images
         img.removeAttribute('srcset');
         img.removeAttribute('sizes');
+        img.onerror = function() { window.handleImageError(this); };
         
-        // For first slide, load immediately (LCP optimization)
         if (index === 0) {
           img.src = imageUrl;
           img.fetchPriority = 'high';
           img.loading = 'eager';
         } else {
-          // Preload other images in background
+          img.removeAttribute('src');
+          img.dataset.src = imageUrl;
           img.loading = 'lazy';
-          img.src = imageUrl;
         }
         
         img.alt = getTitle(anime);
@@ -635,6 +652,11 @@ const HeroCarousel = {
     this.slides.forEach((slide, i) => {
       if (i < totalSlides) {
         if (i === this.currentIndex) {
+          const slideImg = slide.querySelector('.hero-bg');
+          if (slideImg && slideImg.dataset.src && !slideImg.getAttribute('src')) {
+            slideImg.src = slideImg.dataset.src;
+            delete slideImg.dataset.src;
+          }
           slide.classList.remove('exiting');
           slide.classList.add('active');
         } else {
@@ -751,18 +773,19 @@ document.addEventListener("DOMContentLoaded", () => {
   const idleCallback = window.requestIdleCallback || (cb => setTimeout(cb, 1));
   
   idleCallback(() => {
-    // Auth Setup
-    fetch(`${API_BASE}/api/me`, { credentials: "include" })
-      .then(r => r.ok ? r.json() : Promise.reject('Not authenticated'))
-      .then(d => {
-        if (d.user && authArea) {
-          authArea.innerHTML = `
-            <a href="/profile.html" class="auth-link" style="color: var(--accent); font-weight: bold;">My Profile</a>
-            <a href="/watchlist.html" class="auth-link">Watchlist</a>
-            <button class="auth-link" onclick="logout()">Logout</button>
-          `;
-        }
-      }).catch(() => {});
+    // Auth Setup (uses deduplicated session helper from layout.js)
+    const getSession = typeof window.getSessionUser === 'function'
+      ? window.getSessionUser()
+      : fetch(`${API_BASE}/api/me`, { credentials: "include" }).then(r => r.ok ? r.json() : { user: null }).catch(() => ({ user: null }));
+    getSession.then(d => {
+      if (d && d.user && authArea && authArea.querySelector('a[href="/login.html"]')) {
+        authArea.innerHTML = `
+          <a href="/profile.html" class="auth-link" style="color: var(--accent); font-weight: bold;">My Profile</a>
+          <a href="/watchlist.html" class="auth-link">Watchlist</a>
+          <button class="auth-link" onclick="logout()">Logout</button>
+        `;
+      }
+    });
 
     // Search Autocomplete Panel Setup
     const dropdown = document.createElement("div");
@@ -775,7 +798,7 @@ document.addEventListener("DOMContentLoaded", () => {
     let autocompleteTimeout;
     const runAutocomplete = (query) => {
       clearTimeout(autocompleteTimeout);
-      if (query.length < 3) {
+      if (query.length < 2) {
         dropdown.classList.remove("active");
         dropdown.innerHTML = "";
         return;
@@ -798,14 +821,15 @@ document.addEventListener("DOMContentLoaded", () => {
           data.forEach(item => {
             const row = document.createElement("div");
             row.className = "autocomplete-item";
-            const displayTitle = item.title_english || item.title;
-            const score = item.score ? `⭐ ${item.score}` : '⭐ N/A';
-            const year = item.year || (item.aired && item.aired.prop && item.aired.prop.from && item.aired.prop.from.year) || 'N/A';
+            const displayTitle = item.title_english || item.title || 'Untitled';
+            const score = item.score ? `⭐ ${escapeHtml(String(item.score))}` : '⭐ N/A';
+            const year = escapeHtml(String(item.year || (item.aired && item.aired.prop && item.aired.prop.from && item.aired.prop.from.year) || 'N/A'));
+            const thumb = escapeHtml(item.images?.jpg?.small_image_url || item.images?.jpg?.image_url || window.DEFAULT_POSTER_SVG);
             row.innerHTML = `
-              <img src="${item.images?.jpg?.small_image_url || item.images?.jpg?.image_url}" alt="${displayTitle}">
+              <img src="${thumb}" alt="${escapeHtml(displayTitle)}" onerror="handleImageError(this)">
               <div class="autocomplete-info">
-                <div class="autocomplete-title">${displayTitle}</div>
-                <div class="autocomplete-meta">${item.type || 'TV'} · ${year} · <span class="autocomplete-score">${score}</span></div>
+                <div class="autocomplete-title">${escapeHtml(displayTitle)}</div>
+                <div class="autocomplete-meta">${escapeHtml(item.type || 'TV')} · ${year} · <span class="autocomplete-score">${score}</span></div>
               </div>
             `;
             row.onclick = () => {
@@ -848,7 +872,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const query = e.target.value.trim();
         resetVibeSliders();
         if (searchClear) searchClear.style.display = query.length > 0 ? 'block' : 'none';
-        if (query.length < 3) {
+        if (query.length < 2) {
           dropdown.classList.remove("active");
           dropdown.innerHTML = "";
           if (appState.viewState.mode === 'search') resetToHome();
@@ -866,7 +890,7 @@ document.addEventListener("DOMContentLoaded", () => {
         if (e.key === 'Enter') {
           e.preventDefault();
           const query = searchInput.value.trim();
-          if (query.length >= 3) {
+          if (query.length >= 2) {
             dropdown.classList.remove("active");
             triggerFullSearch(query);
           }
@@ -880,14 +904,13 @@ document.addEventListener("DOMContentLoaded", () => {
         dropdown.classList.remove("active");
         dropdown.innerHTML = "";
         resetToHome();
-        loadAllData();
       };
     }
 
     document.addEventListener("click", (e) => {
       if (searchContainer && !searchContainer.contains(e.target)) {
         dropdown.classList.remove("active");
-      } else if (searchInput && searchInput.value.trim().length >= 3) {
+      } else if (searchInput && searchInput.value.trim().length >= 2 && dropdown.children.length > 0) {
         dropdown.classList.add("active");
       }
     });
@@ -931,13 +954,13 @@ document.addEventListener("DOMContentLoaded", () => {
   const handleSearch = debounce(async (query) => {
     if (searchClear) searchClear.style.display = query.length > 0 ? 'block' : 'none';
     if (!resultsBox) {
-      if (query.length >= 3) {
+      if (query.length >= 2) {
         appState.viewState.mode = 'search'; 
         window.location.href = `/?search=${encodeURIComponent(query)}`;
       }
       return;
     }
-    if (query.length < 3) {
+    if (query.length < 2) {
       if (appState.viewState.mode === 'search') resetToHome();
       return;
     }
@@ -970,23 +993,32 @@ document.addEventListener("DOMContentLoaded", () => {
 
   async function loadSearchPage(query, btnElement = null) {
     if (!resultsBox) return;
+    const signal = currentSearchAbortController?.signal || null;
     try {
       let data = [];
       try {
         const res = await fetch(`${API_BASE}/api/search?q=${encodeURIComponent(query)}`, {
-          signal: currentSearchAbortController.signal,
+          signal,
           credentials: "include"
         });
         if (res.ok) {
           const json = await res.json();
-          data = Array.isArray(json.data) ? json.data : [];
+          if (!json.isFallback && Array.isArray(json.data)) {
+            data = json.data;
+          }
         }
-      } catch (_) {}
+      } catch (innerErr) {
+        if (innerErr && innerErr.name === "AbortError") throw innerErr;
+      }
+
+      if (signal && signal.aborted) return;
 
       if (!data.length) {
-        const jikanData = await queuedFetch(`https://api.jikan.moe/v4/anime?q=${encodeURIComponent(query)}&limit=24`, 'critical');
-        data = Array.isArray(jikanData) ? jikanData : [];
+        const meta = await fetchWithMeta(`https://api.jikan.moe/v4/anime?q=${encodeURIComponent(query)}&limit=24`, 2, 'critical', signal);
+        data = Array.isArray(meta.data) ? meta.data : [];
       }
+
+      if (signal && signal.aborted) return;
 
       if (!data.length) {
         resultsBox.innerHTML = `<div class="empty-state"><p>No results found.</p></div>`;
@@ -994,7 +1026,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       renderAnimeGrid(resultsBox, data);
     } catch (err) {
-      if (err.name === "AbortError") return;
+      if (err && err.name === "AbortError") return;
       resultsBox.innerHTML = `<div class="empty-state"><p>Failed to load search results</p></div>`;
       console.error(err);
     }
@@ -1034,7 +1066,7 @@ document.addEventListener("DOMContentLoaded", () => {
       searchHeader.className = "filter-header";
       resultsBox.parentElement.insertBefore(searchHeader, resultsBox);
     }
-    searchHeader.innerHTML = `<h2 style="font-size: 1.5rem;">${clickedChip ? clickedChip.innerText : genreName} Anime</h2>`;
+    searchHeader.innerHTML = `<h2 style="font-size: 1.5rem;">${escapeHtml(clickedChip ? clickedChip.innerText : genreName)} Anime</h2>`;
     searchHeader.style.display = "block";
 
     resultsBox.replaceChildren();
@@ -1134,13 +1166,13 @@ document.addEventListener("DOMContentLoaded", () => {
       const currentSeason = `${seasons[month]} ${year}`;
 
       card.innerHTML = `
-        <div class="latest-card-img" onclick="location.href='${animeUrl}'">
-          <img src="${imgUrl}" alt="${escapeHtml(anime.title)}" loading="lazy">
+        <div class="latest-card-img" onclick="location.href='${escapeHtml(animeUrl)}'">
+          <img src="${escapeHtml(imgUrl || window.DEFAULT_POSTER_SVG)}" alt="${escapeHtml(anime.title || '')}" loading="lazy" onerror="handleImageError(this)">
         </div>
         <div class="latest-card-info">
-          <span class="latest-card-type">${anime.type || 'TV'} · ${currentSeason}</span>
-          <h3 class="latest-card-title" onclick="location.href='${animeUrl}'">${escapeHtml(anime.title_english || anime.title)}</h3>
-          <div class="latest-card-ep-strip" onclick="location.href='${animeUrl}'">
+          <span class="latest-card-type">${escapeHtml(anime.type || 'TV')} · ${escapeHtml(currentSeason)}</span>
+          <h3 class="latest-card-title" onclick="location.href='${escapeHtml(animeUrl)}'">${escapeHtml(anime.title_english || anime.title || 'Untitled')}</h3>
+          <div class="latest-card-ep-strip" onclick="location.href='${escapeHtml(animeUrl)}'">
             <span>ep. ${epNum}</span>
             <span>❯</span>
           </div>
@@ -1193,9 +1225,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
         card.innerHTML = `
           <div class="popular-item-rank rank-${rank}">${rank}</div>
-          <img src="${imgUrl}" alt="${escapeHtml(anime.title)}" class="popular-item-poster" onclick="location.href='${animeUrl}'">
-          <div class="popular-item-details" onclick="location.href='${animeUrl}'">
-            <h4 class="popular-item-title">${escapeHtml(anime.title_english || anime.title)}</h4>
+          <img src="${escapeHtml(imgUrl || window.DEFAULT_POSTER_SVG)}" alt="${escapeHtml(anime.title || '')}" class="popular-item-poster" loading="lazy" onerror="handleImageError(this)" onclick="location.href='${escapeHtml(animeUrl)}'">
+          <div class="popular-item-details" onclick="location.href='${escapeHtml(animeUrl)}'">
+            <h4 class="popular-item-title">${escapeHtml(anime.title_english || anime.title || 'Untitled')}</h4>
             <div class="popular-item-stats">
               <span class="popular-item-views">${viewsFormatted}</span>
               ${badgeHtml}
@@ -1210,20 +1242,24 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  // Load All Data (Prioritized Viewport & Instant Zero-Frame Hydration)
+  // Load All Data (single airing request shared between Hero & Trending, no double Hero render)
   async function loadAllData() {
     try {
-      // 0-frame Hero hydration from pre-seeded/cached data
-      const initialHero = window.FALLBACK_TRENDING_CATALOG || [];
-      if (initialHero.length && !HeroCarousel.animeData.length) {
-        HeroCarousel.populateSlides(initialHero);
-      }
-
-      // 1. Critical Lane: Fresh Hero Carousel
-      queuedFetch("https://api.jikan.moe/v4/top/anime?filter=airing&sfw=true&limit=5", 'critical')
+      // 1. Critical Lane: Fetch airing list once and reuse for both Hero (top 5) and Trending row
+      const trendingUrl = "https://api.jikan.moe/v4/top/anime?filter=airing&sfw=true&limit=25";
+      queuedFetch(trendingUrl, 'critical')
         .then(data => {
-          if (data && data.length) {
-            HeroCarousel.populateSlides(data);
+          const items = Array.isArray(data) ? data : [];
+          if (items.length) {
+            HeroCarousel.populateSlides(items.slice(0, 5));
+            renderSectionItems("trending", items);
+          } else if (window.FALLBACK_TRENDING_CATALOG?.length) {
+            HeroCarousel.populateSlides(window.FALLBACK_TRENDING_CATALOG.slice(0, 5));
+          }
+        })
+        .catch(() => {
+          if (window.FALLBACK_TRENDING_CATALOG?.length && !HeroCarousel.animeData.length) {
+            HeroCarousel.populateSlides(window.FALLBACK_TRENDING_CATALOG.slice(0, 5));
           }
         });
 
@@ -1232,7 +1268,6 @@ document.addEventListener("DOMContentLoaded", () => {
 
       // 3. Background Lane: Below-the-fold content
       idleCallback(() => {
-        loadSection("trending", "https://api.jikan.moe/v4/top/anime?filter=airing&sfw=true&limit=25", 'background');
         loadPopularSidebar();
         loadRecentEpisodesPreview();
       });
@@ -1388,32 +1423,35 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  async function loadSection(id, url, priority = 'background') {
+  function renderSectionItems(id, items) {
     const box = getElement(id);
     if (!box) return;
     if (!carousels[id]) carousels[id] = { currentPage: 0, totalCards: 0 };
-    
+    carousels[id].totalCards = items.length;
+    const fragment = document.createDocumentFragment();
+    items.forEach(a => {
+      const card = createCard(a);
+      card.style.width = '100%';
+      card.style.height = '100%';
+      fragment.appendChild(card);
+    });
+    box.replaceChildren(fragment);
+
+    if (!box.dataset.scrollBound) {
+      box.addEventListener("scroll", () => updateScrollButtons(box));
+      box.dataset.scrollBound = 'true';
+    }
+
+    updateCarousel(id);
+    setTimeout(() => updateScrollButtons(box), 100);
+  }
+
+  async function loadSection(id, url, priority = 'background') {
+    const box = getElement(id);
+    if (!box) return;
     try {
       const data = await queuedFetch(url, priority);
-      const items = Array.isArray(data) ? data : [];
-      carousels[id].totalCards = items.length;
-      const fragment = document.createDocumentFragment();
-      items.forEach(a => {
-        const card = createCard(a);
-        card.style.width = '100%';
-        card.style.height = '100%';
-        fragment.appendChild(card);
-      });
-      box.replaceChildren(fragment);
-      
-      // Bind scroll boundary check (only once using a flag)
-      if (!box.dataset.scrollBound) {
-        box.addEventListener("scroll", () => updateScrollButtons(box));
-        box.dataset.scrollBound = 'true';
-      }
-      
-      updateCarousel(id);
-      setTimeout(() => updateScrollButtons(box), 100);
+      renderSectionItems(id, Array.isArray(data) ? data : []);
     } catch(e) { 
       console.error(`Section ${id} load error:`, e);
       box.innerHTML = '<div class="error-state">Failed to load</div>';
@@ -1475,13 +1513,14 @@ document.addEventListener("DOMContentLoaded", () => {
             if (a.mal_id) location.href = getAnimeUrl(a);
           }
         };
-        const imgUrl = a.images?.jpg?.image_url || a.images?.jpg?.large_image_url || '';
+        const imgUrl = escapeHtml(a.images?.jpg?.image_url || a.images?.jpg?.large_image_url || window.DEFAULT_POSTER_SVG);
+        const safeTitle = escapeHtml(getTitle(a));
         div.innerHTML = `
           <span class="rank">#${i + 1}</span>
-          <img src="${imgUrl}" alt="${getTitle(a)}" loading="lazy">
+          <img src="${imgUrl}" alt="${safeTitle}" loading="lazy" onerror="handleImageError(this)">
           <div class="top-item-info">
-            <span class="top-title">${getTitle(a)}</span>
-            <span class="top-score">⭐ ${a.score || "N/A"}</span>
+            <span class="top-title">${safeTitle}</span>
+            <span class="top-score">⭐ ${escapeHtml(String(a.score || "N/A"))}</span>
           </div>
         `;
         fragment.appendChild(div);
@@ -1521,9 +1560,10 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!box) return;
 
     try {
-      // Get today's day name for accurate schedule
+      // Get today's day name in JST to match Japan broadcast schedules
       const days = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
-      const today = days[new Date().getDay()];
+      const jstNow = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Tokyo" }));
+      const today = days[jstNow.getDay()];
 
       const items = await queuedFetch(`https://api.jikan.moe/v4/schedules?filter=${today}&sfw=true&limit=25`, 'background');
       let validItems = Array.isArray(items) ? items.filter(a => a && (a.title || a.title_english)) : [];
@@ -1547,7 +1587,7 @@ document.addEventListener("DOMContentLoaded", () => {
           images: anime.images
         };
         const episode = {
-          mal_id: anime.episodes || '?',
+          mal_id: 'AIRING',
           title: anime.broadcast?.time ? `Airs at ${anime.broadcast.time} JST` : 'Airing Today'
         };
         const card = createEpisodeCard(entry, episode);
@@ -1579,7 +1619,10 @@ document.addEventListener("DOMContentLoaded", () => {
   // Cleanup on page unload
   window.addEventListener('beforeunload', () => { 
     HeroCarousel.destroy();
-    cleanupObserver(); 
+    cleanupObserver();
+    if (window.scheduleCountdownInterval) {
+      clearInterval(window.scheduleCountdownInterval);
+    }
   });
 });
 
@@ -1764,15 +1807,21 @@ async function loadSchedule(day) {
   
   grid.innerHTML = `<div class="loading active">Fetching ${normalizedDay}'s anime...</div>`;
 
-  // Fetch watchlist to cache it in localStorage for alerts check
-  fetch(`${API_BASE}/api/watchlist`, { credentials: "include" })
-    .then(r => r.json())
-    .then(items => {
-      if (Array.isArray(items)) {
-        localStorage.setItem('anicrunch_user_watchlist', JSON.stringify(items));
-      }
-    })
-    .catch(() => {});
+  // Fetch watchlist only if authenticated (avoids 401 console spam for guests)
+  const checkAuth = typeof window.getSessionUser === 'function'
+    ? window.getSessionUser()
+    : fetch(`${API_BASE}/api/me`, { credentials: "include" }).then(r => r.ok ? r.json() : { user: null }).catch(() => ({ user: null }));
+  checkAuth.then(d => {
+    if (!d || !d.user) return;
+    fetch(`${API_BASE}/api/watchlist`, { credentials: "include" })
+      .then(r => r.ok ? r.json() : [])
+      .then(items => {
+        if (Array.isArray(items)) {
+          localStorage.setItem('anicrunch_user_watchlist', JSON.stringify(items));
+        }
+      })
+      .catch(() => {});
+  });
 
   // Initialize alert toggle button
   initScheduleAlertsToggle();
@@ -1798,14 +1847,17 @@ async function loadSchedule(day) {
           if (anime.mal_id) location.href = getAnimeUrl(anime);
         }
       };
-      const imgUrl = anime.images?.jpg?.image_url || anime.images?.jpg?.large_image_url || '';
+      const imgUrl = escapeHtml(anime.images?.jpg?.image_url || anime.images?.jpg?.large_image_url || window.DEFAULT_POSTER_SVG);
+      const safeTitle = escapeHtml(getTitle(anime));
+      const safeGenres = escapeHtml((anime.genres || []).slice(0, 2).map(g => g.name).join(', ') || 'N/A');
+      const safeTime = escapeHtml(anime.broadcast?.time || 'TBA');
       div.innerHTML = `
-        <img src="${imgUrl}" class="schedule-img" alt="${getTitle(anime)}" loading="lazy">
+        <img src="${imgUrl}" class="schedule-img" alt="${safeTitle}" loading="lazy" onerror="handleImageError(this)">
         <div class="schedule-info">
-          <div class="time-badge">⏰ ${anime.broadcast?.time || 'TBA'} JST</div>
-          ${anime.broadcast?.time ? `<div class="countdown-badge" data-broadcast-day="${normalizedDay}" data-broadcast-time="${anime.broadcast.time}" data-mal-id="${anime.mal_id}" style="font-size: 11.5px; color: var(--muted); margin-top: 4px;">⏳ Calculating...</div>` : ''}
-          <div class="schedule-title">${getTitle(anime)}</div>
-          <div class="schedule-meta">${(anime.genres || []).slice(0, 2).map(g => g.name).join(', ') || 'N/A'}</div>
+          <div class="time-badge">⏰ ${safeTime} JST</div>
+          ${anime.broadcast?.time ? `<div class="countdown-badge" data-broadcast-day="${escapeHtml(normalizedDay)}" data-broadcast-time="${safeTime}" data-mal-id="${escapeHtml(String(anime.mal_id))}" style="font-size: 11.5px; color: var(--muted); margin-top: 4px;">⏳ Calculating...</div>` : ''}
+          <div class="schedule-title">${safeTitle}</div>
+          <div class="schedule-meta">${safeGenres}</div>
         </div>
       `;
       fragment.appendChild(div);
@@ -1839,15 +1891,16 @@ async function loadAllRecentEpisodes(page = 1, append = false) {
   if (recentEpisodesLoading) return;
   recentEpisodesLoading = true;
 
-  // Get today's day name
+  // Get today's day name in JST
   const days = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
-  const today = days[new Date().getDay()];
+  const jstNow = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Tokyo" }));
+  const today = days[jstNow.getDay()];
 
   // Update the hero subtitle with today's day
   const heroSubtitle = document.querySelector('.recent-hero p');
   if (heroSubtitle) {
     const dayCapitalized = today.charAt(0).toUpperCase() + today.slice(1);
-    heroSubtitle.textContent = `Anime episodes airing on ${dayCapitalized} – stay up to date!`;
+    heroSubtitle.textContent = `Anime episodes airing on ${dayCapitalized} (JST) – stay up to date!`;
   }
 
   if (!append) {
@@ -1855,9 +1908,10 @@ async function loadAllRecentEpisodes(page = 1, append = false) {
   }
 
   try {
-    const itemsRaw = await queuedFetch(`https://api.jikan.moe/v4/schedules?filter=${today}&sfw=true&page=${page}&limit=25`, 'background');
+    const meta = await fetchWithMeta(`https://api.jikan.moe/v4/schedules?filter=${today}&sfw=true&page=${page}&limit=25`, 2, 'background');
+    const itemsRaw = meta.data;
     let items = Array.isArray(itemsRaw) ? itemsRaw.filter(a => a && (a.title || a.title_english)) : [];
-    const hasNext = items.length >= 25;
+    const hasNext = Boolean(meta.pagination?.has_next_page);
 
     // Sort by score descending if present
     items.sort((a, b) => (b.score || 0) - (a.score || 0));
@@ -1882,7 +1936,7 @@ async function loadAllRecentEpisodes(page = 1, append = false) {
         images: anime.images
       };
       const episode = {
-        mal_id: anime.episodes || '?',
+        mal_id: 'AIRING',
         title: anime.broadcast?.time ? `Airs at ${anime.broadcast.time} JST` : 'Airing Today'
       };
       const card = createEpisodeCard(entry, episode);
@@ -1947,18 +2001,18 @@ async function spinWheel() {
   overlay.classList.add('active');
   
   try {
-    // 1. Fetch winning anime from Jikan API in background
-    const anime = await queuedFetch('https://api.jikan.moe/v4/random/anime?sfw=true', 'critical');
+    // 1. Fetch winning anime from Jikan API (defensively unwrap if fallback returned array)
+    let anime = await queuedFetch('https://api.jikan.moe/v4/random/anime?sfw=true', 'critical');
+    if (Array.isArray(anime)) {
+      anime = anime[Math.floor(Math.random() * anime.length)];
+    }
     if (!anime || !anime.mal_id) throw new Error("No random anime data found");
 
-    // 2. Fetch popular seasonal anime to act as decoys in the strip
+    // 2. Fetch popular seasonal anime through resilient cache/queue to act as decoys
     let decoys = [];
     try {
-      const seasonalRes = await fetch('https://api.jikan.moe/v4/seasons/now?sfw=true&limit=15');
-      if (seasonalRes.ok) {
-        const json = await seasonalRes.json();
-        decoys = json.data || [];
-      }
+      const seasonalData = await queuedFetch('https://api.jikan.moe/v4/seasons/now?sfw=true&limit=15', 'background');
+      decoys = Array.isArray(seasonalData) ? seasonalData : [];
     } catch (_) {}
 
     // Fallback decoys if fetch fails
@@ -2002,9 +2056,11 @@ async function spinWheel() {
     rouletteItems.forEach(item => {
       const card = document.createElement("div");
       card.className = `roulette-card ${item.isWinner ? 'winner-card' : ''}`;
+      const safeImg = escapeHtml(item.image || window.DEFAULT_POSTER_SVG);
+      const safeTitle = escapeHtml(item.title || 'Anime');
       card.innerHTML = `
-        <img src="${item.image}" alt="${item.title}" loading="eager">
-        <div class="roulette-card-title">${item.title}</div>
+        <img src="${safeImg}" alt="${safeTitle}" loading="eager" onerror="handleImageError(this)">
+        <div class="roulette-card-title">${safeTitle}</div>
       `;
       strip.appendChild(card);
     });
@@ -2021,7 +2077,10 @@ async function spinWheel() {
 
     // 6. Reveal winning states and redirect
     await delay(3500);
-    document.getElementById("rouletteWinnerTitle").innerHTML = `Selected: <strong style="color: #ff6bc5;">${winnerTitle}</strong>!`;
+    const winnerEl = document.getElementById("rouletteWinnerTitle");
+    if (winnerEl) {
+      winnerEl.innerHTML = `Selected: <strong style="color: #ff6bc5;">${escapeHtml(winnerTitle || 'Anime')}</strong>!`;
+    }
     const winnerCardEl = document.querySelector(".winner-card");
     if (winnerCardEl) winnerCardEl.classList.add("reveal");
 
@@ -2076,11 +2135,12 @@ function showToast(message, type = 'info') {
   
   toast.className = `toast toast-${type}`;
   
+  clearTimeout(window.__toastTimer);
   requestAnimationFrame(() => {
     toast.classList.add('show');
   });
   
-  setTimeout(() => { 
+  window.__toastTimer = setTimeout(() => { 
     toast.classList.remove('show'); 
   }, 4000);
 }

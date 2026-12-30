@@ -2,6 +2,7 @@ require("dotenv").config();
 
 const express = require("express");
 const path = require("path");
+const crypto = require("crypto");
 const session = require("express-session");
 const bcrypt = require("bcryptjs");
 const cors = require("cors");
@@ -27,9 +28,9 @@ const storage = multer.diskStorage({
     const type = req.body.type?.trim() || "Local";
     const ext = path.extname(file.originalname).toLowerCase();
     
-    // Sanitize string to remove illegal path/filename characters
-    const sanitize = (str) => str.replace(/[\\/:*?"<>|]/g, "").replace(/\s+/g, " ");
-    const finalName = `[${sanitize(animeTitle)}] - ${sanitize(songTitle)} [${sanitize(type)}]${ext}`;
+    // Sanitize string to remove illegal path/filename characters and path traversal segments
+    const sanitize = (str) => String(str).replace(/\.\./g, "").replace(/[\\/:*?"<>|\x00-\x1f]/g, "").replace(/\s+/g, " ").trim().slice(0, 80);
+    const finalName = `[${sanitize(animeTitle) || "Local Library"}] - ${sanitize(songTitle) || "Uploaded Track"} [${sanitize(type) || "Local"}]${ext}`;
     cb(null, finalName);
   }
 });
@@ -95,7 +96,7 @@ app.use(
       if (allowedOrigins.includes(origin)) {
         return callback(null, true);
       }
-      return callback(new Error('Not allowed by CORS'));
+      return callback(null, false);
     },
     credentials: true
   })
@@ -163,135 +164,224 @@ app.get("/sitemap.xml", async (req, res) => {
 /* =====================
    SEO CLEAN URL ROUTING
 ===================== */
-app.get("/anime/:id-:slug", (req, res) => {
+app.get(["/anime/:id-:slug", "/anime/:id(\\d+)"], (req, res) => {
   res.sendFile(path.join(__dirname, "public", "anime.html"));
 });
 
 app.use(express.static(path.join(__dirname, "public")));
 
 /* =====================
-   JIKAN API PROXY WITH CACHE
-   Proxies requests to Jikan API with aggressive server-side caching.
-   This eliminates 504/429 errors from the client since the server
-   caches responses and can retry more reliably than the browser.
+   SHARED FETCH TIMEOUT & JIKAN API PROXY WITH BOUNDED LRU CACHE
+   - Single rate-limited slot scheduler (never holds queue during timeouts/backoff)
+   - Bounded LRU cache supporting both array and single-object Jikan responses
+   - In-flight request deduplication & sorted query keys
+   - Path allowlist & safe fallback handling (never caches empty/fallback/random)
 ===================== */
 const jikanCache = new Map();
+const jikanInflight = new Map();
+const JIKAN_CACHE_MAX = 400;
 const JIKAN_CACHE_TTL = 30 * 60 * 1000; // 30 minutes
 const JIKAN_STALE_TTL = 6 * 60 * 60 * 1000; // Serve stale data for up to 6 hours
+const JIKAN_MIN_INTERVAL = 360; // ~2.7 req/sec (under Jikan's 3 req/sec limit)
+const ALLOWED_JIKAN_ROOTS = new Set([
+  "anime", "manga", "top", "seasons", "schedules", "reviews", "random", "genres", "characters", "recommendations"
+]);
 
-let serverJikanQueue = Promise.resolve();
+let jikanSlotChain = Promise.resolve();
+let lastJikanDispatch = 0;
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: controller.signal
+    });
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function acquireJikanSlot() {
+  const ticket = jikanSlotChain.catch(() => {}).then(async () => {
+    const wait = Math.max(0, JIKAN_MIN_INTERVAL - (Date.now() - lastJikanDispatch));
+    if (wait > 0) await new Promise(r => setTimeout(r, wait));
+    lastJikanDispatch = Date.now();
+  });
+  jikanSlotChain = ticket;
+  return ticket;
+}
+
+function getJikanCache(key) {
+  const entry = jikanCache.get(key);
+  if (!entry) return null;
+  // Refresh insertion order (LRU)
+  jikanCache.delete(key);
+  jikanCache.set(key, entry);
+  return entry;
+}
+
+function setJikanCache(key, data) {
+  if (jikanCache.has(key)) jikanCache.delete(key);
+  jikanCache.set(key, { data, timestamp: Date.now() });
+  while (jikanCache.size > JIKAN_CACHE_MAX) {
+    const oldestKey = jikanCache.keys().next().value;
+    jikanCache.delete(oldestKey);
+  }
+}
+
+function isCacheableJikanPayload(json, jikanPath) {
+  if (!json || json.isFallback || !json.data) return false;
+  if (/^random(\/|$)/i.test(jikanPath)) return false;
+  if (Array.isArray(json.data)) return json.data.length > 0;
+  return typeof json.data === "object" && Object.keys(json.data).length > 0;
+}
+
+function buildCanonicalQueryString(queryObj) {
+  const params = new URLSearchParams();
+  Object.keys(queryObj || {}).sort().forEach(key => {
+    const val = queryObj[key];
+    if (Array.isArray(val)) {
+      val.forEach(v => params.append(key, String(v)));
+    } else if (val !== undefined && val !== null) {
+      params.append(key, String(val));
+    }
+  });
+  return params.toString();
+}
 
 async function fetchJikanWithRetry(url, retries = 3) {
-  return new Promise((resolve, reject) => {
-    serverJikanQueue = serverJikanQueue.catch(() => {}).then(async () => {
-      await new Promise(r => setTimeout(r, 360)); // Minimum 360ms gap between server requests to Jikan
+  let lastError = null;
+  for (let attempt = 0; attempt < retries; attempt++) {
+    try {
+      await acquireJikanSlot();
+      const response = await fetchWithTimeout(
+        url,
+        { headers: { "Accept": "application/json", "User-Agent": "AniCrunch/2.0 (contact@anicrunch.page)" } },
+        8000
+      );
 
-      let lastError = null;
-      for (let attempt = 0; attempt < retries; attempt++) {
-        try {
-          const controller = new AbortController();
-          const timeout = setTimeout(() => controller.abort(), 8000);
-          const response = await fetch(url, {
-            signal: controller.signal,
-            headers: { "Accept": "application/json" }
-          });
-          clearTimeout(timeout);
-
-          if (response.status === 429 || response.status === 503 || response.status === 504) {
-            const backoff = Math.pow(2, attempt) * 1000 + Math.random() * 500;
-            console.warn(`[Jikan Proxy] Status ${response.status} for ${url}, retrying in ${Math.round(backoff)}ms (${attempt + 1}/${retries})`);
-            await new Promise(r => setTimeout(r, backoff));
-            continue;
-          }
-
-          if (!response.ok) {
-            throw new Error(`HTTP ${response.status}`);
-          }
-
-          const data = await response.json();
-          return resolve(data);
-        } catch (err) {
-          lastError = err;
-          if (attempt < retries - 1) {
-            await new Promise(r => setTimeout(r, 1000 * (attempt + 1)));
-          }
-        }
+      if (response.status === 429 || response.status === 503 || response.status === 504) {
+        const retryAfter = parseInt(response.headers.get("retry-after") || "0", 10);
+        const backoff = retryAfter > 0
+          ? Math.min(retryAfter * 1000, 5000)
+          : Math.pow(2, attempt) * 1000 + Math.random() * 400;
+        console.warn(`[Jikan Proxy] Status ${response.status} for ${url}, retrying in ${Math.round(backoff)}ms (${attempt + 1}/${retries})`);
+        await new Promise(r => setTimeout(r, backoff));
+        continue;
       }
-      reject(lastError || new Error("All retries failed"));
+
+      if (!response.ok) {
+        const err = new Error(`HTTP ${response.status}`);
+        err.status = response.status;
+        if (response.status >= 400 && response.status < 500) {
+          throw err; // Do not retry client errors (e.g. 404)
+        }
+        throw err;
+      }
+
+      return await response.json();
+    } catch (err) {
+      lastError = err;
+      if (err.status && err.status >= 400 && err.status < 500) {
+        throw err;
+      }
+      if (attempt < retries - 1) {
+        await new Promise(r => setTimeout(r, 800 * (attempt + 1)));
+      }
+    }
+  }
+  throw lastError || new Error("All retries failed");
+}
+
+function fetchJikanDedup(cacheKey, jikanUrl, jikanPath, retries = 3) {
+  if (jikanInflight.has(cacheKey)) {
+    return jikanInflight.get(cacheKey);
+  }
+  const p = fetchJikanWithRetry(jikanUrl, retries)
+    .then(json => {
+      if (isCacheableJikanPayload(json, jikanPath)) {
+        setJikanCache(cacheKey, json);
+      }
+      return json;
+    })
+    .finally(() => {
+      jikanInflight.delete(cacheKey);
     });
-  });
+  jikanInflight.set(cacheKey, p);
+  return p;
 }
 
 app.get("/api/jikan/*", async (req, res) => {
-  // Build the Jikan URL from the request path and query
-  const jikanPath = req.params[0]; // everything after /api/jikan/
-  const queryString = new URLSearchParams(req.query).toString();
-  const jikanUrl = `https://api.jikan.moe/v4/${jikanPath}${queryString ? '?' + queryString : ''}`;
+  const jikanPath = String(req.params[0] || "").replace(/^\/+/, "");
+  const rootSegment = jikanPath.split("/")[0].toLowerCase();
+  if (!jikanPath || jikanPath.includes("..") || !ALLOWED_JIKAN_ROOTS.has(rootSegment)) {
+    return res.status(400).json({ error: "Invalid Jikan endpoint path", data: null });
+  }
+
+  const isRandom = rootSegment === "random";
+  const queryString = buildCanonicalQueryString(req.query);
+  const jikanUrl = `https://api.jikan.moe/v4/${jikanPath}${queryString ? "?" + queryString : ""}`;
   const cacheKey = jikanUrl;
 
-  // Check cache
-  const cached = jikanCache.get(cacheKey);
-  const now = Date.now();
-
-  if (cached) {
-    // Fresh cache hit — return immediately
-    if (now - cached.timestamp < JIKAN_CACHE_TTL) {
-      return res.json(cached.data);
-    }
-    // Stale but usable — return stale data and refresh in background
-    if (now - cached.timestamp < JIKAN_STALE_TTL) {
-      res.json(cached.data);
-      // Background refresh (fire and forget)
-      fetchJikanWithRetry(jikanUrl, 2).then(json => {
-        jikanCache.set(cacheKey, { data: json, timestamp: Date.now() });
-      }).catch(() => {});
-      return;
+  if (!isRandom) {
+    const cached = getJikanCache(cacheKey);
+    const now = Date.now();
+    if (cached) {
+      if (now - cached.timestamp < JIKAN_CACHE_TTL) {
+        return res.json(cached.data);
+      }
+      if (now - cached.timestamp < JIKAN_STALE_TTL) {
+        res.json(cached.data);
+        fetchJikanDedup(cacheKey, jikanUrl, jikanPath, 2).catch(() => {});
+        return;
+      }
     }
   }
 
-  // No cache or expired — fetch fresh
   try {
-    const json = await fetchJikanWithRetry(jikanUrl, 3);
-    if (json && json.data && Array.isArray(json.data) && json.data.length > 0) {
-      jikanCache.set(cacheKey, { data: json, timestamp: now });
-    }
+    const json = isRandom
+      ? await fetchJikanWithRetry(jikanUrl, 2)
+      : await fetchJikanDedup(cacheKey, jikanUrl, jikanPath, 3);
     return res.json(json);
   } catch (err) {
     console.error(`[Jikan Proxy] Failed to fetch ${jikanUrl}:`, err.message);
-    if (cached) {
-      return res.json(cached.data);
+    if (!isRandom) {
+      const stale = getJikanCache(cacheKey);
+      if (stale) return res.json(stale.data);
     }
-    return res.json({ data: [], pagination: { has_next_page: false }, isFallback: true });
+    const status = err.status === 404 ? 404 : 502;
+    return res.status(status).json({
+      data: isRandom || /^anime\/\d+$/.test(jikanPath) || /^manga\/\d+$/.test(jikanPath) ? null : [],
+      pagination: { has_next_page: false },
+      isFallback: true
+    });
   }
 });
-
-/* =====================
-   SESSION SETUP
-===================== */
-app.use(
-  session({
-    name: "anicrunch.sid",
-    secret: process.env.SESSION_SECRET || "anicrunch-super-secret-key-dev-2026",
-    resave: false,
-    saveUninitialized: false,
-    cookie: {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production", // Secure in prod only
-      sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
-      maxAge: 7 * 24 * 60 * 60 * 1000 // 7 days
-    }
-  })
-);
 
 /* =====================
    RATE LIMITING
 ===================== */
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 50, // Limit each IP to 50 requests per windowMs
+  max: 50,
   standardHeaders: true,
   legacyHeaders: false,
 });
+
+const apiLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minute
+  max: 180,
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+app.use("/api/jikan/", apiLimiter);
+app.use("/api/search", apiLimiter);
+app.use("/api/music/", apiLimiter);
+app.use("/api/media", apiLimiter);
+app.use("/api/stream", apiLimiter);
 
 /* =====================
    DATABASE (SUPABASE)
@@ -305,10 +395,93 @@ const pool = new Pool({
 });
 
 /* =====================
+   SESSION SETUP (Zero-dep Postgres Session Store)
+===================== */
+class PostgresSessionStore extends session.Store {
+  constructor(pgPool) {
+    super();
+    this.pool = pgPool;
+    this.ready = false;
+  }
+  get(sid, cb) {
+    this.pool
+      .query("SELECT sess FROM sessions WHERE sid = $1 AND expire > NOW()", [sid])
+      .then(res => cb(null, res.rows[0]?.sess || null))
+      .catch(err => cb(err));
+  }
+  set(sid, sess, cb) {
+    const maxAge = sess?.cookie?.maxAge || 7 * 24 * 60 * 60 * 1000;
+    const expire = new Date(Date.now() + maxAge);
+    this.pool
+      .query(
+        `INSERT INTO sessions (sid, sess, expire) VALUES ($1, $2::jsonb, $3)
+         ON CONFLICT (sid) DO UPDATE SET sess = EXCLUDED.sess, expire = EXCLUDED.expire`,
+        [sid, JSON.stringify(sess), expire]
+      )
+      .then(() => cb && cb(null))
+      .catch(err => cb && cb(err));
+  }
+  destroy(sid, cb) {
+    this.pool
+      .query("DELETE FROM sessions WHERE sid = $1", [sid])
+      .then(() => cb && cb(null))
+      .catch(err => cb && cb(err));
+  }
+  touch(sid, sess, cb) {
+    const maxAge = sess?.cookie?.maxAge || 7 * 24 * 60 * 60 * 1000;
+    const expire = new Date(Date.now() + maxAge);
+    this.pool
+      .query("UPDATE sessions SET expire = $2 WHERE sid = $1", [sid, expire])
+      .then(() => cb && cb(null))
+      .catch(err => cb && cb(err));
+  }
+}
+
+const isProd = process.env.NODE_ENV === "production";
+if (isProd && !process.env.SESSION_SECRET) {
+  console.warn("[SECURITY] SESSION_SECRET env var is missing! Using random ephemeral secret (sessions will reset on restart).");
+}
+const sessionSecret = process.env.SESSION_SECRET || crypto.randomBytes(32).toString("hex");
+const cookieSameSite = process.env.COOKIE_SAMESITE || "lax";
+const sessionCookieOptions = {
+  httpOnly: true,
+  secure: isProd,
+  sameSite: cookieSameSite,
+  maxAge: 7 * 24 * 60 * 60 * 1000 // 7 days
+};
+
+const sessionStore = new PostgresSessionStore(pool);
+app.use(
+  session({
+    name: "anicrunch.sid",
+    store: sessionStore,
+    secret: sessionSecret,
+    resave: false,
+    saveUninitialized: false,
+    cookie: sessionCookieOptions
+  })
+);
+
+// Periodically purge expired DB sessions
+setInterval(() => {
+  pool.query("DELETE FROM sessions WHERE expire <= NOW()").catch(() => {});
+}, 60 * 60 * 1000).unref();
+
+/* =====================
    DATABASE INIT (AUTO-MIGRATION)
 ===================== */
 async function initDB() {
   try {
+    // Create persistent sessions table
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS sessions (
+        sid VARCHAR(255) PRIMARY KEY,
+        sess JSONB NOT NULL,
+        expire TIMESTAMPTZ NOT NULL
+      );
+    `);
+    await pool.query(`CREATE INDEX IF NOT EXISTS sessions_expire_idx ON sessions (expire);`);
+
     // Create users table if not exists
     await pool.query(`
       CREATE TABLE IF NOT EXISTS users (
@@ -333,17 +506,25 @@ async function initDB() {
       );
     `);
 
-    // Ensure UNIQUE constraint on (user_id, anime_id) for watchlists ON CONFLICT queries
-    await pool.query(`
-      DO $$
-      BEGIN
-        IF NOT EXISTS (
-          SELECT 1 FROM pg_constraint WHERE conname = 'watchlists_user_anime_unique'
-        ) THEN
-          ALTER TABLE watchlists ADD CONSTRAINT watchlists_user_anime_unique UNIQUE (user_id, anime_id);
-        END IF;
-      END $$;
-    `);
+    // Ensure UNIQUE constraint on (user_id, anime_id) without aborting remaining migrations
+    try {
+      await pool.query(`
+        DELETE FROM watchlists a USING watchlists b
+        WHERE a.id < b.id AND a.user_id = b.user_id AND a.anime_id = b.anime_id;
+      `);
+      await pool.query(`
+        DO $$
+        BEGIN
+          IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint WHERE conname = 'watchlists_user_anime_unique'
+          ) THEN
+            ALTER TABLE watchlists ADD CONSTRAINT watchlists_user_anime_unique UNIQUE (user_id, anime_id);
+          END IF;
+        END $$;
+      `);
+    } catch (constraintErr) {
+      console.warn("Watchlist unique constraint check warning:", constraintErr.message);
+    }
 
     // Add missing columns to watchlists table
     await pool.query(`
@@ -647,10 +828,11 @@ async function initDB() {
       }
     ];
 
+    const existingQuizRes = await pool.query("SELECT question FROM quizzes");
+    const existingQuestions = new Set(existingQuizRes.rows.map(r => r.question));
     let insertedCount = 0;
     for (const q of sampleQuizzes) {
-      const exist = await pool.query("SELECT 1 FROM quizzes WHERE question=$1", [q.question]);
-      if (exist.rows.length === 0) {
+      if (!existingQuestions.has(q.question)) {
         await pool.query(
           "INSERT INTO quizzes (question, options, correct_option_index) VALUES ($1, $2, $3)",
           [q.question, q.options, q.correct_option_index]
@@ -658,20 +840,20 @@ async function initDB() {
         insertedCount++;
       }
     }
-    console.log(`Seeding complete! Synchronized ${insertedCount} new quizzes. Total count is now ${parseInt(checkQuiz.rows[0].count, 10) + insertedCount}.`);
+    console.log(`Seeding complete! Synchronized ${insertedCount} new quizzes. Total count is now ${existingQuestions.size + insertedCount}.`);
   } catch (err) {
     console.error("Database migration error:", err);
   }
 }
-initDB();
 
-// Temporary health check to debug production DB issues
+// Health check (does not leak internal errors or env flags)
 app.get("/api/health", async (req, res) => {
   try {
-    const result = await pool.query("SELECT 1 as ok");
-    res.json({ db: "connected", hasDBUrl: !!process.env.DATABASE_URL, hasSecret: !!process.env.SESSION_SECRET });
+    await pool.query("SELECT 1 as ok");
+    res.json({ status: "ok", db: "connected" });
   } catch (err) {
-    res.json({ db: "error", error: err.message, hasDBUrl: !!process.env.DATABASE_URL, hasSecret: !!process.env.SESSION_SECRET });
+    console.error("Health check DB error:", err.message);
+    res.status(503).json({ status: "degraded", db: "unavailable" });
   }
 });
 
@@ -734,8 +916,12 @@ app.post("/api/signup", authLimiter, async (req, res) => {
 });
 
 app.post("/api/login", authLimiter, async (req, res) => {
-  const username = req.body.username?.trim().toLowerCase();
-  const password = req.body.password;
+  const username = typeof req.body.username === "string" ? req.body.username.trim().toLowerCase() : "";
+  const password = typeof req.body.password === "string" ? req.body.password : "";
+
+  if (!username || !password) {
+    return res.status(400).json({ message: "Username and password are required" });
+  }
 
   try {
     const result = await pool.query(
@@ -764,7 +950,12 @@ app.post("/api/login", authLimiter, async (req, res) => {
 
 app.post("/api/logout", (req, res) => {
   req.session.destroy(() => {
-    res.clearCookie("anicrunch.sid");
+    res.clearCookie("anicrunch.sid", {
+      httpOnly: sessionCookieOptions.httpOnly,
+      secure: sessionCookieOptions.secure,
+      sameSite: sessionCookieOptions.sameSite,
+      path: "/"
+    });
     res.json({ success: true });
   });
 });
@@ -789,17 +980,38 @@ app.get("/api/watchlist", requireAuth, async (req, res) => {
   }
 });
 
+const VALID_WATCHLIST_STATUSES = new Set(["watching", "completed", "plan"]);
+
+function sanitizeHttpUrl(urlStr) {
+  if (typeof urlStr !== "string") return "";
+  const trimmed = urlStr.trim();
+  if (!trimmed) return "";
+  if (trimmed.length > 2048 || !/^https?:\/\//i.test(trimmed)) return null;
+  return trimmed;
+}
+
 app.post("/api/watchlist/add", requireAuth, async (req, res) => {
-  const { animeId, genres, title, imageUrl } = req.body;
+  const animeId = Number(req.body.animeId);
+  const genres = typeof req.body.genres === "string" ? req.body.genres.slice(0, 500) : "";
+  const title = typeof req.body.title === "string" ? req.body.title.trim().slice(0, 300) : "";
+  const imageUrl = sanitizeHttpUrl(req.body.imageUrl || "");
+
+  if (!Number.isInteger(animeId) || animeId <= 0) {
+    return res.status(400).json({ message: "Invalid animeId" });
+  }
+  if (imageUrl === null) {
+    return res.status(400).json({ message: "Invalid imageUrl protocol" });
+  }
 
   try {
     await pool.query(
       `INSERT INTO watchlists (user_id, anime_id, status, progress, genres, anime_title, image_url) 
        VALUES ($1, $2, 'plan', 0, $3, $4, $5) 
        ON CONFLICT (user_id, anime_id) DO UPDATE 
-       SET anime_title = EXCLUDED.anime_title,
+       SET anime_title = CASE WHEN EXCLUDED.anime_title <> '' THEN EXCLUDED.anime_title ELSE watchlists.anime_title END,
+           genres = CASE WHEN EXCLUDED.genres <> '' THEN EXCLUDED.genres ELSE watchlists.genres END,
            image_url = CASE WHEN EXCLUDED.image_url <> '' THEN EXCLUDED.image_url ELSE watchlists.image_url END`,
-      [req.session.user.id, animeId, genres || '', title || '', imageUrl || '']
+      [req.session.user.id, animeId, genres, title, imageUrl]
     );
     res.json({ success: true });
   } catch (err) {
@@ -809,7 +1021,46 @@ app.post("/api/watchlist/add", requireAuth, async (req, res) => {
 });
 
 app.post("/api/watchlist/update", requireAuth, async (req, res) => {
-  const { animeId, status, progress, score, genres, title, imageUrl } = req.body;
+  const animeId = Number(req.body.animeId);
+  if (!Number.isInteger(animeId) || animeId <= 0) {
+    return res.status(400).json({ message: "Invalid animeId" });
+  }
+
+  let status = null;
+  if (req.body.status !== undefined && req.body.status !== null) {
+    if (!VALID_WATCHLIST_STATUSES.has(req.body.status)) {
+      return res.status(400).json({ message: "Invalid status value" });
+    }
+    status = req.body.status;
+  }
+
+  let progress = null;
+  if (req.body.progress !== undefined && req.body.progress !== null) {
+    const p = Number(req.body.progress);
+    if (!Number.isInteger(p) || p < 0 || p > 50000) {
+      return res.status(400).json({ message: "Invalid progress value" });
+    }
+    progress = p;
+  }
+
+  let score = null;
+  if (req.body.score !== undefined && req.body.score !== null) {
+    const s = Number(req.body.score);
+    if (!Number.isInteger(s) || s < 1 || s > 10) {
+      return res.status(400).json({ message: "Invalid score value" });
+    }
+    score = s;
+  }
+
+  const genres = typeof req.body.genres === "string" && req.body.genres.trim() ? req.body.genres.slice(0, 500) : null;
+  const title = typeof req.body.title === "string" && req.body.title.trim() ? req.body.title.trim().slice(0, 300) : null;
+  let imageUrl = null;
+  if (req.body.imageUrl !== undefined && req.body.imageUrl !== null && String(req.body.imageUrl).trim() !== "") {
+    imageUrl = sanitizeHttpUrl(req.body.imageUrl);
+    if (imageUrl === null) {
+      return res.status(400).json({ message: "Invalid imageUrl protocol" });
+    }
+  }
 
   try {
     await pool.query(
@@ -831,7 +1082,10 @@ app.post("/api/watchlist/update", requireAuth, async (req, res) => {
 });
 
 app.post("/api/watchlist/remove", requireAuth, async (req, res) => {
-  const { animeId } = req.body;
+  const animeId = Number(req.body.animeId);
+  if (!Number.isInteger(animeId) || animeId <= 0) {
+    return res.status(400).json({ message: "Invalid animeId" });
+  }
 
   try {
     await pool.query(
@@ -900,36 +1154,43 @@ app.post("/api/profile/update", requireAuth, async (req, res) => {
 /* =====================
    QUIZ ROUTES (NEW)
 ===================== */
+function getUtcDateString() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function pickDailyQuizzes(allQuizzes) {
+  const daysSinceEpoch = Math.floor(Date.now() / 86400000);
+  const dailyQuestions = [];
+  const totalQ = allQuizzes.length;
+  for (let i = 0; i < Math.min(3, totalQ); i++) {
+    const index = ((daysSinceEpoch * 3) + i) % totalQ;
+    if (allQuizzes[index]) {
+      dailyQuestions.push(allQuizzes[index]);
+    }
+  }
+  return dailyQuestions;
+}
+
 app.get("/api/quiz/today", requireAuth, async (req, res) => {
   try {
-    const daysSinceEpoch = Math.floor(Date.now() / 86400000);
-    
-    // Fetch all quiz questions
+    const todayUtc = getUtcDateString();
     const quizzesRes = await pool.query("SELECT id, question, options FROM quizzes ORDER BY id");
     const allQuizzes = quizzesRes.rows;
-    
+
     if (allQuizzes.length === 0) {
       return res.status(404).json({ message: "No quizzes available yet." });
     }
-    
-    // Pick 3 stable daily questions using index modulo
-    const dailyQuestions = [];
-    const totalQ = allQuizzes.length;
-    for (let i = 0; i < 3; i++) {
-      const index = ((daysSinceEpoch * 3) + i) % totalQ;
-      if (allQuizzes[index]) {
-        dailyQuestions.push(allQuizzes[index]);
-      }
-    }
-    
-    // Check if user has already played today
+
+    const dailyQuestions = pickDailyQuizzes(allQuizzes);
+
+    // Check if user has already played today (UTC date matches countdown timer)
     const historyRes = await pool.query(
-      "SELECT score FROM user_quiz_history WHERE user_id=$1 AND played_date = CURRENT_DATE",
-      [req.session.user.id]
+      "SELECT score FROM user_quiz_history WHERE user_id=$1 AND played_date = $2::date",
+      [req.session.user.id, todayUtc]
     );
     const alreadyPlayed = historyRes.rows.length > 0;
     const score = alreadyPlayed ? historyRes.rows[0].score : 0;
-    
+
     res.json({
       questions: dailyQuestions,
       alreadyPlayed,
@@ -943,65 +1204,85 @@ app.get("/api/quiz/today", requireAuth, async (req, res) => {
 
 app.post("/api/quiz/submit", requireAuth, async (req, res) => {
   const { answers } = req.body;
-  
-  if (!Array.isArray(answers)) {
+
+  if (!Array.isArray(answers) || answers.length === 0) {
     return res.status(400).json({ message: "Invalid submission format" });
   }
-  
+
+  const todayUtc = getUtcDateString();
+  const client = await pool.connect();
+
   try {
-    // Check if already played today
-    const historyRes = await pool.query(
-      "SELECT * FROM user_quiz_history WHERE user_id=$1 AND played_date = CURRENT_DATE",
-      [req.session.user.id]
-    );
-    
-    if (historyRes.rows.length > 0) {
-      return res.status(400).json({ message: "You have already completed today's quiz challenge!" });
-    }
-    
+    await client.query("BEGIN");
+
+    // Fetch today's valid questions and correct indices inside transaction
+    const quizzesRes = await client.query("SELECT id, correct_option_index, options FROM quizzes ORDER BY id");
+    const dailyQuestions = pickDailyQuizzes(quizzesRes.rows);
+    const dailyMap = new Map(dailyQuestions.map(q => [Number(q.id), q]));
+
+    // Deduplicate submitted answers and restrict to today's question IDs
+    const seenIds = new Set();
     let correctCount = 0;
     const results = [];
-    
+
     for (const ans of answers) {
-      const quizRes = await pool.query("SELECT correct_option_index FROM quizzes WHERE id=$1", [ans.questionId]);
-      if (quizRes.rows.length > 0) {
-        const correctIdx = quizRes.rows[0].correct_option_index;
-        const isCorrect = Number(ans.selectedOptionIndex) === correctIdx;
-        if (isCorrect) correctCount++;
-        results.push({
-          questionId: ans.questionId,
-          correct: isCorrect,
-          correctOptionIndex: correctIdx
-        });
-      }
+      if (!ans || typeof ans !== "object") continue;
+      const qId = Number(ans.questionId);
+      if (!Number.isInteger(qId) || seenIds.has(qId) || !dailyMap.has(qId)) continue;
+      seenIds.add(qId);
+
+      const rawIdx = ans.selectedOptionIndex;
+      if (rawIdx === null || rawIdx === undefined || rawIdx === "") continue;
+      const selectedIdx = Number(rawIdx);
+      const q = dailyMap.get(qId);
+      const optionCount = Array.isArray(q.options) ? q.options.length : 4;
+      if (!Number.isInteger(selectedIdx) || selectedIdx < 0 || selectedIdx >= optionCount) continue;
+
+      const correctIdx = q.correct_option_index;
+      const isCorrect = selectedIdx === correctIdx;
+      if (isCorrect) correctCount++;
+      results.push({
+        questionId: qId,
+        correct: isCorrect,
+        correctOptionIndex: correctIdx
+      });
     }
-    
+
+    // Atomically claim today's play slot first to prevent TOCTOU double-submission
+    const insertHistory = await client.query(
+      "INSERT INTO user_quiz_history (user_id, played_date, score) VALUES ($1, $2::date, $3) ON CONFLICT (user_id, played_date) DO NOTHING RETURNING id",
+      [req.session.user.id, todayUtc, correctCount]
+    );
+
+    if (insertHistory.rows.length === 0) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ message: "You have already completed today's quiz challenge!" });
+    }
+
     const pointsAwarded = correctCount * 10;
-    
-    // Update total quiz stats for the user
-    await pool.query(
+
+    await client.query(
       `INSERT INTO user_quiz_stats (user_id, points, last_played) 
-       VALUES ($1, $2, CURRENT_DATE) 
+       VALUES ($1, $2, $3::date) 
        ON CONFLICT (user_id) DO UPDATE 
        SET points = user_quiz_stats.points + $2,
-           last_played = CURRENT_DATE`,
-      [req.session.user.id, pointsAwarded]
+           last_played = $3::date`,
+      [req.session.user.id, pointsAwarded, todayUtc]
     );
-    
-    // Log play in history
-    await pool.query(
-      "INSERT INTO user_quiz_history (user_id, played_date, score) VALUES ($1, CURRENT_DATE, $2) ON CONFLICT DO NOTHING",
-      [req.session.user.id, correctCount]
-    );
-    
+
+    await client.query("COMMIT");
+
     res.json({
       score: correctCount,
       pointsAwarded,
       results
     });
   } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
     console.error(err);
     res.status(500).json({ message: "Error submitting answers" });
+  } finally {
+    client.release();
   }
 });
 
@@ -1033,6 +1314,8 @@ const musicCache = {
   atSlug: new Map(),         // TTL: 24 hours
   atCatalog: new Map(),      // TTL: 12 hours
   itunes: new Map(),         // TTL: 24 hours
+  discovery: null,           // TTL: 30 mins
+  discoveryExpires: 0,
   radioPool: null,           // TTL: 15 mins
   radioExpires: 0
 };
@@ -1119,9 +1402,9 @@ async function getAnimeThemesSlugByMalId(malId) {
   
   try {
     const url = `https://api.animethemes.moe/resource?filter[site]=MyAnimeList&filter[external_id]=${malId}&include=anime`;
-    const res = await fetch(url, {
+    const res = await fetchWithTimeout(url, {
       headers: { "User-Agent": "AniCrunch/2.0 (Anime Music Player; contact@anicrunch.page)" }
-    });
+    }, 8000);
     if (!res.ok) return null;
     const json = await res.json();
     const resources = json.resources || [];
@@ -1173,9 +1456,9 @@ async function getAnimeThemesBySlug(slug) {
   
   try {
     const url = `https://api.animethemes.moe/anime/${encodeURIComponent(slug)}?include=animethemes.song.artists,animethemes.animethemeentries.videos.audio,images`;
-    const res = await fetch(url, {
+    const res = await fetchWithTimeout(url, {
       headers: { "User-Agent": "AniCrunch/2.0 (Anime Music Player; contact@anicrunch.page)" }
-    });
+    }, 8000);
     if (!res.ok) return null;
     const json = await res.json();
     const anime = json.anime;
@@ -1248,7 +1531,7 @@ async function searchItunesTrack(songTitle, artistName = "") {
   
   try {
     const term = encodeURIComponent(`${cleanTitle} ${cleanArtist}`.trim());
-    const res = await fetch(`https://itunes.apple.com/search?term=${term}&media=music&entity=song&limit=10`);
+    const res = await fetchWithTimeout(`https://itunes.apple.com/search?term=${term}&media=music&entity=song&limit=10`, {}, 7000);
     if (!res.ok) return null;
     const json = await res.json();
     const results = json.results || [];
@@ -1304,6 +1587,93 @@ async function searchItunesTrack(songTitle, artistName = "") {
 }
 
 /* =====================
+   SHARED RANGE STREAMING PROXY HELPER
+===================== */
+function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, redirectDepth = 0) {
+  if (redirectDepth > 4) {
+    if (!res.headersSent) res.status(502).send("Too many redirects");
+    return;
+  }
+  if (!isDomainAllowed(targetUrl)) {
+    if (!res.headersSent) res.status(403).send("Host not allowed by media proxy");
+    return;
+  }
+
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(targetUrl);
+  } catch (err) {
+    if (!res.headersSent) res.status(400).send("Invalid target URL");
+    return;
+  }
+
+  const options = {
+    hostname: parsedUrl.hostname,
+    port: parsedUrl.port || (parsedUrl.protocol === "https:" ? 443 : 80),
+    path: parsedUrl.pathname + parsedUrl.search,
+    method: "GET",
+    headers: {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 AniCrunch/2.0",
+      ...extraHeaders
+    }
+  };
+
+  if (req.headers.range) {
+    options.headers["Range"] = req.headers.range;
+  }
+
+  const client = parsedUrl.protocol === "https:" ? https : http;
+  const proxyReq = client.request(options, (proxyRes) => {
+    if (proxyRes.statusCode >= 300 && proxyRes.statusCode < 400 && proxyRes.headers.location) {
+      proxyRes.resume();
+      try {
+        const nextUrl = new URL(proxyRes.headers.location, parsedUrl).toString();
+        if (!isDomainAllowed(nextUrl)) {
+          if (!res.headersSent) res.status(403).send("Redirect target not allowed");
+          return;
+        }
+        return proxyMediaStream(req, res, nextUrl, extraHeaders, redirectDepth + 1);
+      } catch (e) {
+        if (!res.headersSent) res.status(502).send("Invalid redirect target");
+        return;
+      }
+    }
+
+    const responseHeaders = {
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Headers": "Range, Origin, X-Requested-With, Content-Type, Accept",
+      "Access-Control-Expose-Headers": "Content-Range, Content-Length, Accept-Ranges",
+      "Accept-Ranges": proxyRes.headers["accept-ranges"] || "bytes"
+    };
+
+    if (proxyRes.headers["content-type"]) responseHeaders["Content-Type"] = proxyRes.headers["content-type"];
+    if (proxyRes.headers["content-length"]) responseHeaders["Content-Length"] = proxyRes.headers["content-length"];
+    if (proxyRes.headers["content-range"]) responseHeaders["Content-Range"] = proxyRes.headers["content-range"];
+    if (proxyRes.headers["cache-control"]) responseHeaders["Cache-Control"] = proxyRes.headers["cache-control"];
+
+    res.writeHead(proxyRes.statusCode, responseHeaders);
+    proxyRes.pipe(res);
+  });
+
+  proxyReq.setTimeout(15000, () => {
+    proxyReq.destroy(new Error("Upstream media timeout"));
+  });
+
+  proxyReq.on("error", (err) => {
+    console.error("Media proxy error:", err.message);
+    if (!res.headersSent) {
+      res.status(502).send("Bad Gateway streaming media");
+    }
+  });
+
+  res.on("close", () => {
+    if (!res.writableEnded) proxyReq.destroy();
+  });
+
+  proxyReq.end();
+}
+
+/* =====================
    RANGE STREAMING MEDIA PROXY (/api/media)
 ===================== */
 app.get("/api/media", (req, res) => {
@@ -1311,68 +1681,7 @@ app.get("/api/media", (req, res) => {
   if (!targetUrl) {
     return res.status(400).send("Target URL 'u' parameter is required");
   }
-  
-  if (!isDomainAllowed(targetUrl)) {
-    return res.status(403).send("Host not allowed by media proxy");
-  }
-  
-  try {
-    const parsedUrl = new URL(targetUrl);
-    const options = {
-      hostname: parsedUrl.hostname,
-      port: parsedUrl.port || (parsedUrl.protocol === "https:" ? 443 : 80),
-      path: parsedUrl.pathname + parsedUrl.search,
-      method: "GET",
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 AniCrunch/2.0",
-        "Referer": "https://animethemes.moe/"
-      }
-    };
-    
-    // Forward incoming Range header for video/audio seeking
-    if (req.headers.range) {
-      options.headers["Range"] = req.headers.range;
-    }
-    
-    const client = parsedUrl.protocol === "https:" ? https : http;
-    const proxyReq = client.request(options, (proxyRes) => {
-      // Handle redirect
-      if (proxyRes.statusCode >= 300 && proxyRes.statusCode < 400 && proxyRes.headers.location) {
-        return res.redirect(302, `/api/media?u=${encodeURIComponent(proxyRes.headers.location)}`);
-      }
-      
-      const responseHeaders = {
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Headers": "Range, Origin, X-Requested-With, Content-Type, Accept",
-        "Access-Control-Expose-Headers": "Content-Range, Content-Length, Accept-Ranges",
-        "Accept-Ranges": proxyRes.headers["accept-ranges"] || "bytes"
-      };
-      
-      if (proxyRes.headers["content-type"]) responseHeaders["Content-Type"] = proxyRes.headers["content-type"];
-      if (proxyRes.headers["content-length"]) responseHeaders["Content-Length"] = proxyRes.headers["content-length"];
-      if (proxyRes.headers["content-range"]) responseHeaders["Content-Range"] = proxyRes.headers["content-range"];
-      if (proxyRes.headers["cache-control"]) responseHeaders["Cache-Control"] = proxyRes.headers["cache-control"];
-      
-      res.writeHead(proxyRes.statusCode, responseHeaders);
-      proxyRes.pipe(res);
-    });
-    
-    proxyReq.on("error", (err) => {
-      console.error("Media proxy error:", err.message);
-      if (!res.headersSent) {
-        res.status(502).send("Bad Gateway streaming media");
-      }
-    });
-    
-    req.on("close", () => {
-      proxyReq.destroy();
-    });
-    
-    proxyReq.end();
-  } catch (err) {
-    console.error("Invalid media URL:", err.message);
-    res.status(400).send("Invalid target URL");
-  }
+  proxyMediaStream(req, res, targetUrl, { "Referer": "https://animethemes.moe/" });
 });
 
 /* =====================
@@ -1381,49 +1690,7 @@ app.get("/api/media", (req, res) => {
 app.get("/api/stream", (req, res) => {
   const targetUrl = req.query.u;
   if (!targetUrl) return res.status(400).send("Target URL 'u' required");
-  
-  if (!isDomainAllowed(targetUrl)) {
-    return res.status(403).send("Host not allowed");
-  }
-  
-  try {
-    const parsedUrl = new URL(targetUrl);
-    const options = {
-      hostname: parsedUrl.hostname,
-      port: 443,
-      path: parsedUrl.pathname + parsedUrl.search,
-      method: "GET",
-      headers: {
-        "User-Agent": "AniCrunch/2.0 Music Player"
-      }
-    };
-    
-    if (req.headers.range) {
-      options.headers["Range"] = req.headers.range;
-    }
-    
-    const proxyReq = https.request(options, (proxyRes) => {
-      const responseHeaders = {
-        "Access-Control-Allow-Origin": "*",
-        "Accept-Ranges": "bytes"
-      };
-      if (proxyRes.headers["content-type"]) responseHeaders["Content-Type"] = proxyRes.headers["content-type"];
-      if (proxyRes.headers["content-length"]) responseHeaders["Content-Length"] = proxyRes.headers["content-length"];
-      if (proxyRes.headers["content-range"]) responseHeaders["Content-Range"] = proxyRes.headers["content-range"];
-      
-      res.writeHead(proxyRes.statusCode, responseHeaders);
-      proxyRes.pipe(res);
-    });
-    
-    proxyReq.on("error", (err) => {
-      if (!res.headersSent) res.status(502).send("Stream error");
-    });
-    
-    req.on("close", () => proxyReq.destroy());
-    proxyReq.end();
-  } catch (err) {
-    res.status(400).send("Invalid stream URL");
-  }
+  proxyMediaStream(req, res, targetUrl, {});
 });
 
 /* =====================
@@ -1443,19 +1710,20 @@ app.get("/api/music/themes/:identifier", async (req, res) => {
     let animeData = null;
     let atCatalog = null;
 
-    // A. If numeric MAL ID, fetch Jikan info + map to AnimeThemes slug
+    // A. If numeric MAL ID, fetch Jikan info (via shared rate-limited dedup queue) + map to AnimeThemes slug
     if (malId) {
       const jikanCached = getMemCache(musicCache.jikan, `anime_${malId}`);
       if (jikanCached) {
         animeData = jikanCached;
       } else {
-        const jikanRes = await fetch(`https://api.jikan.moe/v4/anime/${malId}/full`, {
-          headers: { "User-Agent": "AniCrunch/2.0 (Theme Resolver; contact@anicrunch.page)" }
-        });
-        if (jikanRes.ok) {
-          const jikanJson = await jikanRes.json();
-          animeData = jikanJson.data;
+        try {
+          const jikanPath = `anime/${malId}/full`;
+          const jikanUrl = `https://api.jikan.moe/v4/${jikanPath}`;
+          const jikanJson = await fetchJikanDedup(jikanUrl, jikanUrl, jikanPath, 2);
+          animeData = jikanJson?.data || null;
           if (animeData) setMemCache(musicCache.jikan, `anime_${malId}`, animeData, 3600);
+        } catch (err) {
+          console.warn(`Jikan theme info unavailable for MAL ID ${malId}:`, err.message);
         }
       }
       atSlug = await getAnimeThemesSlugByMalId(malId);
@@ -1638,7 +1906,7 @@ app.get("/api/music/search", async (req, res) => {
 
   try {
     // 1. AnimeThemes Direct Theme Search (Finds exact OP/ED tracks)
-    const atThemePromise = fetch(`https://api.animethemes.moe/animetheme?q=${encodeURIComponent(cleanQ)}&include=song.artists,anime.images,animethemeentries.videos.audio&page[size]=12`, { headers: atHeaders })
+    const atThemePromise = fetchWithTimeout(`https://api.animethemes.moe/animetheme?q=${encodeURIComponent(cleanQ)}&include=song.artists,anime.images,animethemeentries.videos.audio&page[size]=12`, { headers: atHeaders }, 8000)
       .then(r => r.ok ? r.json() : { animethemes: [] })
       .then(j => (j.animethemes || []).map(at => {
         const bestEntry = at.animethemeentries?.[0];
@@ -1662,7 +1930,7 @@ app.get("/api/music/search", async (req, res) => {
       .catch(() => []);
 
     // 2. AnimeThemes Direct Anime Search
-    const atAnimePromise = fetch(`https://api.animethemes.moe/anime?q=${encodeURIComponent(cleanQ)}&include=images,resources&fields[anime]=id,name,slug,year,season&page[size]=10`, { headers: atHeaders })
+    const atAnimePromise = fetchWithTimeout(`https://api.animethemes.moe/anime?q=${encodeURIComponent(cleanQ)}&include=images,resources&fields[anime]=id,name,slug,year,season&page[size]=10`, { headers: atHeaders }, 8000)
       .then(r => r.ok ? r.json() : { anime: [] })
       .then(j => (j.anime || []).map(a => {
         const art = a.images?.find(i => i.facet === 'Large Cover' || i.facet === 'Small Cover') || a.images?.[0];
@@ -1677,12 +1945,12 @@ app.get("/api/music/search", async (req, res) => {
       }))
       .catch(() => []);
 
-    // 3. Jikan Anime Search
-    const jikanPromise = fetch(`https://api.jikan.moe/v4/anime?q=${encodeURIComponent(cleanQ)}&limit=10&sfw=true`, {
-      headers: { "User-Agent": "AniCrunch/2.0 (Anime Search; contact@anicrunch.page)" }
-    })
-      .then(r => r.ok ? r.json() : { data: [] })
-      .then(j => (j.data || []).map(a => ({
+    // 3. Jikan Anime Search (via shared rate-limited dedup queue)
+    const jikanSearchPath = "anime";
+    const jikanSearchQs = buildCanonicalQueryString({ q: cleanQ, limit: 10, sfw: "true" });
+    const jikanSearchUrl = `https://api.jikan.moe/v4/${jikanSearchPath}?${jikanSearchQs}`;
+    const jikanPromise = fetchJikanDedup(jikanSearchUrl, jikanSearchUrl, jikanSearchPath, 2)
+      .then(j => (j?.data || []).map(a => ({
         mal_id: a.mal_id,
         slug: null,
         title: a.title,
@@ -1740,7 +2008,7 @@ async function searchItunesTracks(query, limit = 6) {
   if (!query || !query.trim()) return [];
   try {
     const term = encodeURIComponent(query.trim());
-    const res = await fetch(`https://itunes.apple.com/search?term=${term}&media=music&entity=song&limit=${limit}`);
+    const res = await fetchWithTimeout(`https://itunes.apple.com/search?term=${term}&media=music&entity=song&limit=${limit}`, {}, 7000);
     if (!res.ok) return [];
     const json = await res.json();
     const results = json.results || [];
@@ -1791,26 +2059,29 @@ app.get("/api/music/radio", async (req, res) => {
       21     // One Piece
     ];
     
-    // Shuffle & take 6
-    const sampledIds = curatedMalIds.sort(() => 0.5 - Math.random()).slice(0, 6);
+    // Shuffle & take 6 and resolve in parallel
+    const sampledIds = [...curatedMalIds].sort(() => 0.5 - Math.random()).slice(0, 6);
     const radioTracks = [];
-    
-    for (const id of sampledIds) {
-      const slug = await getAnimeThemesSlugByMalId(id);
-      if (slug) {
+
+    const results = await Promise.allSettled(
+      sampledIds.map(async (id) => {
+        const slug = await getAnimeThemesSlugByMalId(id);
+        if (!slug) return [];
         const catalog = await getAnimeThemesBySlug(slug);
-        if (catalog && catalog.tracks.length > 0) {
-          // Take 1-2 themes from each anime
-          const selected = catalog.tracks.slice(0, 2);
-          for (const t of selected) {
-            radioTracks.push({
-              ...t,
-              malId: id,
-              artwork: `/favicon.png`,
-              source: "animethemes"
-            });
-          }
-        }
+        if (!catalog || catalog.tracks.length === 0) return [];
+        const art = catalog.images?.find(i => i.facet === "Large Cover" || i.facet === "Small Cover") || catalog.images?.[0];
+        return catalog.tracks.slice(0, 2).map(t => ({
+          ...t,
+          malId: id,
+          artwork: art?.link || "/favicon.png",
+          source: "animethemes"
+        }));
+      })
+    );
+
+    for (const r of results) {
+      if (r.status === "fulfilled" && r.value.length > 0) {
+        radioTracks.push(...r.value);
       }
     }
     
@@ -1826,20 +2097,20 @@ app.get("/api/music/radio", async (req, res) => {
   }
 });
 
-// 5. Seasonal & Top Anime for Music Discovery
+// 5. Seasonal & Top Anime for Music Discovery (cached 30 mins & routed via rate-limited queue)
 app.get("/api/music/discovery", async (req, res) => {
   try {
-    const fetchOptions = {
-      headers: { "User-Agent": "AniCrunch/2.0 (Anime Music Discovery; contact@anicrunch.page)" }
-    };
-    
-    const topPromise = fetch("https://api.jikan.moe/v4/top/anime?filter=bypopularity&limit=18", fetchOptions)
-      .then(r => r.ok ? r.json() : { data: [] })
-      .catch(() => ({ data: [] }));
-      
-    const seasonalPromise = fetch("https://api.jikan.moe/v4/seasons/now?limit=18", fetchOptions)
-      .then(r => r.ok ? r.json() : { data: [] })
-      .catch(() => ({ data: [] }));
+    if (musicCache.discovery && musicCache.discoveryExpires > Date.now()) {
+      return res.json(musicCache.discovery);
+    }
+
+    const topQs = buildCanonicalQueryString({ filter: "bypopularity", limit: 18 });
+    const topUrl = `https://api.jikan.moe/v4/top/anime?${topQs}`;
+    const seasonalQs = buildCanonicalQueryString({ limit: 18 });
+    const seasonalUrl = `https://api.jikan.moe/v4/seasons/now?${seasonalQs}`;
+
+    const topPromise = fetchJikanDedup(topUrl, topUrl, "top/anime", 2).catch(() => ({ data: [] }));
+    const seasonalPromise = fetchJikanDedup(seasonalUrl, seasonalUrl, "seasons/now", 2).catch(() => ({ data: [] }));
 
     const [topJson, seasonalJson] = await Promise.all([topPromise, seasonalPromise]);
     
@@ -1924,7 +2195,12 @@ app.get("/api/music/discovery", async (req, res) => {
       ]
     };
     
-    res.json({ trending, seasonal, classics, vibes });
+    const payload = { trending, seasonal, classics, vibes };
+    if (topJson?.data?.length > 0 || seasonalJson?.data?.length > 0) {
+      musicCache.discovery = payload;
+      musicCache.discoveryExpires = Date.now() + 30 * 60 * 1000;
+    }
+    res.json(payload);
   } catch (err) {
     console.error("Discovery error:", err);
     res.status(500).json({ trending: [], seasonal: [], classics: [], vibes: {} });
@@ -1936,14 +2212,6 @@ app.get("/api/music/discovery", async (req, res) => {
 ===================== */
 app.get("/api/music", async (req, res) => {
   try {
-    let registeredUrls = new Set();
-    try {
-      const urlRes = await pool.query("SELECT url FROM music_tracks");
-      registeredUrls = new Set(urlRes.rows.map(r => r.url));
-    } catch (e) {
-      // Offline fallback
-    }
-
     const localTracksList = [];
 
     // Scan disk files and auto-register any missing ones
@@ -2030,7 +2298,11 @@ app.post("/api/music/upload", requireAuth, upload.single("musicFile"), async (re
     if (req.file) {
       trackUrl = `/music/${req.file.filename}`;
     } else if (req.body.remoteUrl?.trim()) {
-      trackUrl = req.body.remoteUrl.trim();
+      const sanitized = sanitizeHttpUrl(req.body.remoteUrl);
+      if (!sanitized) {
+        return res.status(400).json({ message: "Invalid remoteUrl. Only http:// and https:// URLs are allowed." });
+      }
+      trackUrl = sanitized;
     } else {
       return res.status(400).json({ message: "Please upload an audio file or provide a direct track URL." });
     }
@@ -2049,53 +2321,49 @@ app.post("/api/music/upload", requireAuth, upload.single("musicFile"), async (re
 });
 
 /* =====================
-   SEARCH PROXY ROUTE
-===================== */
-/* =====================
-   SEARCH PROXY ROUTE
+   SEARCH PROXY ROUTE (Shared cache + rate-limited queue)
 ===================== */
 app.get("/api/search", async (req, res) => {
-  const query = req.query.q;
-  if (!query || query.trim().length < 2) {
+  const query = typeof req.query.q === "string" ? req.query.q.trim() : "";
+  if (query.length < 2) {
     return res.json({ data: [] });
   }
 
-  const searchUrl = `https://api.jikan.moe/v4/anime?q=${encodeURIComponent(query)}&limit=24&sfw=true`;
-  
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      const response = await fetch(searchUrl);
-      if (response.status === 429 || response.status === 503 || response.status === 504) {
-        await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
-        continue;
-      }
-      if (response.ok) {
-        const json = await response.json();
-        return res.json({ data: json.data || [] });
-      }
-    } catch (err) {
-      if (attempt === 2) console.error("Search proxy error:", err);
-      await new Promise(resolve => setTimeout(resolve, 500));
-    }
+  const jikanPath = "anime";
+  const qs = buildCanonicalQueryString({ q: query, limit: 24, sfw: "true" });
+  const searchUrl = `https://api.jikan.moe/v4/${jikanPath}?${qs}`;
+
+  try {
+    const json = await fetchJikanDedup(searchUrl, searchUrl, jikanPath, 3);
+    return res.json({ data: Array.isArray(json?.data) ? json.data : [] });
+  } catch (err) {
+    console.error("Search proxy error:", err.message);
+    return res.status(502).json({ data: [], isFallback: true, message: "Search service temporarily unavailable" });
   }
-
-  // Fallback default anime list for search if upstream Jikan fails
-  const fallbackList = [
-    { mal_id: 5114, title: "Fullmetal Alchemist: Brotherhood", score: 9.1, year: 2009, type: "TV", images: { jpg: { image_url: "https://cdn.myanimelist.net/images/anime/1208/94745.jpg" } } },
-    { mal_id: 9253, title: "Steins;Gate", score: 9.07, year: 2011, type: "TV", images: { jpg: { image_url: "https://cdn.myanimelist.net/images/anime/1935/127974.jpg" } } },
-    { mal_id: 16498, title: "Attack on Titan", score: 8.55, year: 2013, type: "TV", images: { jpg: { image_url: "https://cdn.myanimelist.net/images/anime/10/47347.jpg" } } },
-    { mal_id: 52991, title: "Frieren: Beyond Journey's End", score: 9.33, year: 2023, type: "TV", images: { jpg: { image_url: "https://cdn.myanimelist.net/images/anime/1015/138006.jpg" } } },
-    { mal_id: 21, title: "One Piece", score: 8.72, year: 1999, type: "TV", images: { jpg: { image_url: "https://cdn.myanimelist.net/images/anime/6/73245.jpg" } } }
-  ];
-
-  const qLower = query.toLowerCase();
-  const matched = fallbackList.filter(item => item.title.toLowerCase().includes(qLower));
-  res.json({ data: matched.length > 0 ? matched : fallbackList });
 });
 
 /* =====================
-   START SERVER
+   ERROR HANDLER (JSON instead of HTML stack traces)
 ===================== */
-app.listen(PORT, () => {
-  console.log(`anicrunch backend running on port ${PORT}`);
+app.use((err, req, res, next) => {
+  console.error("[Express Error]", err.message);
+  if (res.headersSent) return next(err);
+  if (err.type === "entity.parse.failed") {
+    return res.status(400).json({ message: "Invalid JSON payload" });
+  }
+  if (err.name === "MulterError" || (err.message && err.message.includes("Only audio files"))) {
+    return res.status(400).json({ message: err.message });
+  }
+  return res.status(500).json({ message: "Internal server error" });
 });
+
+/* =====================
+   START SERVER (Await DB init before listening)
+===================== */
+initDB()
+  .catch(err => console.error("Initial DB setup failed:", err))
+  .finally(() => {
+    app.listen(PORT, () => {
+      console.log(`anicrunch backend running on port ${PORT}`);
+    });
+  });

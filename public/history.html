@@ -12,6 +12,7 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="manifest" href="/manifest.json">
   <link rel="stylesheet" href="/style.css">
+  <script src="/api-client.js"></script>
   <script src="/layout.js"></script>
 </head>
 <body>
@@ -50,15 +51,14 @@ function escapeHtml(text) {
 }
 
   document.addEventListener("DOMContentLoaded", () => {
-    // Auth Check
-    fetch(`${API_BASE}/api/me`, { credentials: "include" })
-      .then(r => r.json())
+    // Auth Check (deduplicated)
+    (typeof window.getSessionUser === 'function' ? window.getSessionUser() : fetch(`${API_BASE}/api/me`, { credentials: "include" }).then(r => r.json()).catch(() => ({})))
       .then(d => {
         const authArea = document.getElementById("authArea");
-        if (d.user && authArea) {
+        if (d && d.user && authArea) {
           authArea.innerHTML = `<span style="color:var(--muted)">${escapeHtml(d.user.username)}</span>`;
         }
-      }).catch(() => {});
+      });
 
     loadHistory();
   });
@@ -77,10 +77,10 @@ function escapeHtml(text) {
         const card = document.createElement("div");
         card.className = "anime-card";
         
-        const title = anime.title;
-        const score = anime.score || "N/A";
-        const type = anime.type || "TV";
-        const imgUrl = anime.imgUrl;
+        const title = anime.title || "Anime Details";
+        const score = escapeHtml(String(anime.score || "N/A"));
+        const type = escapeHtml(String(anime.type || "TV"));
+        const imgUrl = escapeHtml(anime.imgUrl || window.DEFAULT_POSTER_SVG);
         const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
         const animeUrl = `/anime/${anime.malId}-${slug || 'details'}`;
 

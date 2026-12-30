@@ -12,6 +12,7 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="manifest" href="/manifest.json">
   <link rel="stylesheet" href="/style.css">
+  <script src="/api-client.js"></script>
   <script src="/layout.js"></script>
   <style>
     .watchlist-page { 
@@ -551,25 +552,22 @@ let userAnimeData = {}; // Maps anime_id to { status, progress, score }
 document.addEventListener("DOMContentLoaded", () => {
   const authArea = document.getElementById("authArea");
 
-  // Auth Check (FIXED: Added .username to fix [object Object])
-  fetch(`${API_BASE}/api/me`, { credentials: "include" })
-    .then(r => r.json())
+  // Auth Check (deduplicated)
+  (typeof window.getSessionUser === 'function' ? window.getSessionUser() : fetch(`${API_BASE}/api/me`, { credentials: "include" }).then(r => r.json()).catch(() => ({})))
     .then(d => {
-      if (d.user) {
+      if (d && d.user) {
         authArea.innerHTML = `<span style="color:var(--muted)">${escapeHtml(d.user.username)}</span> <button class="auth-link" onclick="logout()">Logout</button>`;
+        loadWatchlist();
       } else {
         showLoginState();
       }
-    })
-    .catch(() => showLoginState());
+    });
 
   // Logout (FIXED: Added API_BASE and credentials)
   window.logout = () => fetch(`${API_BASE}/api/logout`, { 
     method: "POST", 
     credentials: "include" 
   }).then(() => location.reload());
-
-  loadWatchlist();
 
   document.getElementById('searchInput').addEventListener('input', (e) => {
     applyFilter(currentFilter, e.target.value);
@@ -614,7 +612,8 @@ async function loadWatchlist() {
         },
         userStatus: item.status || 'plan',
         progress: item.progress || 0,
-        score: item.score
+        score: item.score,
+        genres: item.genres ? item.genres.split(',').map(name => ({ name: name.trim() })).filter(g => g.name) : []
       };
 
       allAnime.push(anime);
@@ -646,10 +645,15 @@ async function loadWatchlist() {
 async function enrichMissingMetadata(items) {
   for (const item of items) {
     try {
-      const fetchFn = window.safeJikanFetch || fetch;
-      const res = await fetchFn(`https://api.jikan.moe/v4/anime/${item.anime_id}`);
-      const data = res.data ? res.data : res;
-      if (data && data.mal_id) {
+      let res;
+      if (typeof window.safeJikanFetch === 'function') {
+        res = await window.safeJikanFetch(`https://api.jikan.moe/v4/anime/${item.anime_id}`);
+      } else {
+        const raw = await fetch(`https://api.jikan.moe/v4/anime/${item.anime_id}`);
+        res = raw.ok ? await raw.json() : null;
+      }
+      const data = res?.data ? res.data : null;
+      if (data && data.mal_id && !res.isFallback) {
         const posterUrl = data.images?.jpg?.large_image_url || data.images?.jpg?.image_url || '';
         const fullTitle = data.title_english || data.title || item.anime_title;
         
@@ -682,12 +686,13 @@ async function enrichMissingMetadata(items) {
 
 function renderCardContent(card, anime) {
   const statusLabels = { watching: 'Watching', completed: 'Completed', plan: 'Plan to Watch' };
-  const badgeClass = `badge-${anime.userStatus}`;
+  const safeStatus = statusLabels[anime.userStatus] ? anime.userStatus : 'plan';
+  const badgeClass = `badge-${safeStatus}`;
   const totalEps = anime.episodes || '?';
   
   // Progress Bar Width
   const progressPercent = (typeof totalEps === 'number' && totalEps > 0) ? Math.min((anime.progress / totalEps) * 100, 100) : 0;
-  const posterUrl = anime.images?.jpg?.large_image_url || anime.images?.jpg?.image_url || window.DEFAULT_POSTER_SVG;
+  const posterUrl = escapeHtml(anime.images?.jpg?.large_image_url || anime.images?.jpg?.image_url || window.DEFAULT_POSTER_SVG);
 
   card.innerHTML = `
     <span class="card-badge ${badgeClass}">${statusLabels[anime.userStatus] || 'Watchlist'}</span>
@@ -739,7 +744,9 @@ window.changeProgress = function(id, amount) {
     userAnimeData[id].status = 'completed';
   }
 
-  // Save & Render
+  // Save & Render (keep previous state for rollback on failure)
+  const prevEp = anime.progress;
+  const prevStatus = anime.userStatus;
   anime.progress = newEp;
   userAnimeData[id].progress = newEp;
   
@@ -755,7 +762,18 @@ window.changeProgress = function(id, amount) {
       genres: anime.genres?.map(g => g.name).join(','),
       title: anime.title
     })
-  }).catch(e => console.error("Sync error:", e));
+  }).then(r => {
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  }).catch(e => {
+    console.error("Sync error:", e);
+    anime.progress = prevEp;
+    anime.userStatus = prevStatus;
+    userAnimeData[id].progress = prevEp;
+    userAnimeData[id].status = prevStatus;
+    const c = document.querySelector(`.watchlist-card[data-id="${id}"]`);
+    if (c) renderCardContent(c, anime);
+    updateStats();
+  });
   
   const card = document.querySelector(`.watchlist-card[data-id="${id}"]`);
   if(card) renderCardContent(card, anime);
@@ -776,6 +794,7 @@ window.updateAnimeStatus = function(id, newStatus) {
   }
   
   // Sync to Backend
+  const animeRef = allAnime.find(a => a.mal_id === id);
   fetch(`${API_BASE}/api/watchlist/update`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -783,9 +802,11 @@ window.updateAnimeStatus = function(id, newStatus) {
     body: JSON.stringify({ 
       animeId: id, 
       status: newStatus,
-      genres: anime ? anime.genres?.map(g => g.name).join(',') : '',
-      title: anime ? anime.title : ''
+      genres: animeRef ? animeRef.genres?.map(g => g.name).join(',') : undefined,
+      title: animeRef ? animeRef.title : undefined
     })
+  }).then(r => {
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
   }).catch(e => console.error("Sync error:", e));
   updateStats();
   applyFilter(currentFilter, document.getElementById('searchInput').value);

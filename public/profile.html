@@ -12,6 +12,7 @@
   <title>anicrunch · My Profile</title>
   <meta name="robots" content="noindex, nofollow">
   <link rel="stylesheet" href="/style.css">
+  <script src="/api-client.js"></script>
   <script src="/layout.js"></script>
   <style>
     .profile-page { min-height: 100vh; background: #0f0f1a; }
@@ -275,17 +276,15 @@ function escapeHtml(text) {
 document.addEventListener("DOMContentLoaded", () => {
   const authArea = document.getElementById("authArea");
 
-  fetch(`${API_BASE}/api/me`, { credentials: "include" })
-    .then(r => r.json())
+  (typeof window.getSessionUser === 'function' ? window.getSessionUser() : fetch(`${API_BASE}/api/me`, { credentials: "include" }).then(r => r.json()).catch(() => ({})))
     .then(d => {
-      if (d.user) {
+      if (d && d.user) {
         authArea.innerHTML = `<span style="color:var(--muted)">${escapeHtml(d.user.username)}</span> <button class="auth-link" style="background: none; border: none; color: var(--accent); cursor: pointer; margin-left: 10px;" onclick="logout()">Logout</button>`;
         loadProfile();
       } else {
         location.href = '/login.html';
       }
-    })
-    .catch(() => location.href = '/login.html');
+    });
 
   const siteThemeSelect = document.getElementById('siteTheme');
   const currentTheme = localStorage.getItem("anicrunch_theme") || "default";
@@ -344,9 +343,12 @@ document.addEventListener("DOMContentLoaded", () => {
           img.alt = 'Avatar';
           avatarDisplay.replaceChildren(img);
         } else {
-          avatarDisplay.textContent = '';
+          avatarDisplay.innerHTML = '<svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>';
         }
         document.getElementById('bioDisplay').innerText = bio || 'No bio set.';
+      } else {
+        const errData = await res.json().catch(() => ({}));
+        alert(errData.message || 'Could not save profile changes.');
       }
     } catch (e) {
       console.error(e);
@@ -376,7 +378,7 @@ async function loadProfile() {
       avatarDisplay.replaceChildren(img);
       document.getElementById('avatarUrl').value = data.user.avatar_url;
     } else {
-      avatarDisplay.textContent = '';
+      avatarDisplay.innerHTML = '<svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>';
     }
     
     if (data.user.bio) {

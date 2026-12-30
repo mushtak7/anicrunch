@@ -1,4 +1,4 @@
-@import url("https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&display=swap");
+/* Font loaded via non-blocking <link> in HTML pages */
 
 /* =====================
    THEME VARIABLES
@@ -942,10 +942,8 @@ header input:focus {
   width: 48px;
   height: 48px;
   border-radius: 50%;
-  background: rgba(7, 7, 20, 0.85);
+  background: rgba(7, 7, 20, 0.9);
   border: 1px solid rgba(255, 255, 255, 0.12);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
   color: #fff;
   font-size: 22px;
   cursor: pointer;
@@ -1179,9 +1177,7 @@ header input:focus {
   position: absolute;
   top: 12px;
   right: 12px;
-  background: rgba(7, 7, 20, 0.85);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  background: rgba(7, 7, 20, 0.88);
   padding: 5px 10px;
   border-radius: 50px;
   display: flex;
@@ -3672,13 +3668,9 @@ body.theme-light .sidebar-menu a.active {
   animation: fadeIn 0.4s ease-out;
 }
 
-/* FOUC Protection styles */
-body:not(.layout-ready) {
-  opacity: 0;
-}
+/* Smooth entrance without hiding initial paint (prevents blank screen / slow LCP) */
 body.layout-ready {
   opacity: 1;
-  transition: opacity 0.2s ease-in;
 }
 
 /* =====================

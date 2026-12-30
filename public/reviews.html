@@ -42,25 +42,31 @@
 
 <script>
   document.addEventListener("DOMContentLoaded", async () => {
-    // Auth Check
-    fetch(`${API_BASE}/api/me`, { credentials: "include" })
-      .then(r => r.json())
+    // Auth Check (deduplicated)
+    (typeof window.getSessionUser === 'function' ? window.getSessionUser() : fetch(`${API_BASE}/api/me`, { credentials: "include" }).then(r => r.json()).catch(() => ({})))
       .then(d => {
         const authArea = document.getElementById("authArea");
-        if (d.user && authArea) {
+        if (d && d.user && authArea) {
           authArea.innerHTML = `<span style="color:var(--muted)">${escapeHtml(d.user.username)}</span>`;
         }
-      }).catch(() => {});
+      });
 
     loadCommunityReviews();
   });
 
+  const DEFAULT_AVATAR_SVG = "data:image/svg+xml;charset=utf-8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%20100%20100%22%3E%3Crect%20width%3D%22100%22%20height%3D%22100%22%20fill%3D%22%23222%22%2F%3E%3C%2Fsvg%3E";
+
   async function loadCommunityReviews() {
     const container = document.getElementById("reviewsContainer");
     try {
-      const fetchFn = window.safeJikanFetch || fetch;
-      const res = await fetchFn("https://api.jikan.moe/v4/reviews/anime?limit=10");
-      const list = res.data ? res.data : [];
+      let res;
+      if (typeof window.safeJikanFetch === 'function') {
+        res = await window.safeJikanFetch("https://api.jikan.moe/v4/reviews/anime?limit=10");
+      } else {
+        const raw = await fetch("https://api.jikan.moe/v4/reviews/anime?limit=10");
+        res = raw.ok ? await raw.json() : { data: [] };
+      }
+      const list = Array.isArray(res?.data) ? res.data : [];
 
       container.innerHTML = "";
       if (!list.length) {
@@ -71,35 +77,39 @@
       list.forEach(item => {
         const user = item.user || { username: "MAL User" };
         const anime = item.entry || { title: "Anime Details" };
-        const score = item.score || 8;
+        const score = escapeHtml(String(item.score || 8));
         const reviewText = item.review || "No review content provided.";
         
-        // Strip tags and trim text length
         const cleanedText = reviewText.replace(/<\/?[^>]+(>|$)/g, "");
         const previewText = cleanedText.length > 350 ? cleanedText.substring(0, 350) + "..." : cleanedText;
 
         const card = document.createElement("div");
         card.className = "review-card";
 
-        const animeUrl = `/anime/${anime.mal_id}-details`;
-        const userAvatar = user.images?.jpg?.image_url || "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' fill='%23222'/%3E%3C/svg%3E";
+        const animeUrl = `/anime/${encodeURIComponent(String(anime.mal_id || ''))}-details`;
+        const userAvatar = user.images?.jpg?.image_url || DEFAULT_AVATAR_SVG;
+        const safeReviewUrl = (item.url && (item.url.startsWith('/') || /^https?:\/\//i.test(item.url))) ? item.url : animeUrl;
 
         card.innerHTML = `
           <div class="review-card-header">
             <div class="review-card-user">
-              <img src="${userAvatar}" alt="${user.username}" class="review-user-avatar" onerror="this.src='data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' viewBox=\'0 0 100 100\'%3E%3Crect width=\'100\' height=\'100\' fill=\'%23222\'/%3E%3C/svg%3E'">
+              <img src="${escapeHtml(userAvatar)}" alt="${escapeHtml(user.username)}" class="review-user-avatar" loading="lazy">
               <span class="review-user-name">${escapeHtml(user.username)}</span>
             </div>
             <span class="review-card-rating">Rating: ⭐ ${score}/10</span>
           </div>
-          <a href="${animeUrl}" class="review-anime-ref">
+          <a href="${escapeHtml(animeUrl)}" class="review-anime-ref">
              Reviewed: ${escapeHtml(anime.title)}
           </a>
           <p class="review-content">${escapeHtml(previewText)}</p>
           <div style="display:flex; justify-content:flex-end;">
-            <a href="${item.url}" target="_blank" rel="noopener" class="btn-action" style="padding: 6px 14px; font-size:12px; text-decoration:none;">Read Full Review ↗</a>
+            <a href="${escapeHtml(safeReviewUrl)}" target="_blank" rel="noopener noreferrer" class="btn-action" style="padding: 6px 14px; font-size:12px; text-decoration:none;">Read Full Review ↗</a>
           </div>
         `;
+        const avatarImg = card.querySelector('.review-user-avatar');
+        if (avatarImg) {
+          avatarImg.onerror = () => { avatarImg.onerror = null; avatarImg.src = DEFAULT_AVATAR_SVG; };
+        }
         container.appendChild(card);
       });
 

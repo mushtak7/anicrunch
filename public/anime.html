@@ -28,8 +28,8 @@
     .page-bg { position: fixed; inset: 0; z-index: -1; }
     .page-bg-image {
       position: absolute; inset: 0; background-size: cover; background-position: center top;
-      filter: blur(80px) saturate(1.3) brightness(0.2); opacity: 0.75;
-      transition: transform 0.1s ease-out;
+      filter: blur(36px) saturate(1.2) brightness(0.22); opacity: 0.7;
+      will-change: transform;
     }
     
     .details-container { 
@@ -420,7 +420,7 @@
         
         <button class="btn btn-trailer" id="trailerBtn" style="display:none" onclick="openModal()">▶ Watch Trailer</button>
         
-        <a id="malLink" class="btn btn-secondary" target="_blank">MyAnimeList ↗</a>
+        <a id="malLink" class="btn btn-secondary" target="_blank" rel="noopener noreferrer">MyAnimeList ↗</a>
       </div>
     </div>
 
@@ -535,24 +535,48 @@ but struggles later under its own popularity.
 At its best, it still captures what makes hero stories inspiring.`
 };
 
+async function fetchAnimeJson(url) {
+  if (typeof window.safeJikanFetch === 'function') {
+    return window.safeJikanFetch(url, { priority: 'critical' });
+  }
+  const res = await fetch(url);
+  if (!res.ok) return { data: null, status: res.status };
+  return res.json();
+}
+
+function showAnimeLoadError(message) {
+  document.getElementById('title').innerText = 'Anime Unavailable';
+  document.getElementById('subtitle').innerText = '';
+  document.getElementById('synopsis').innerText = message || 'Unable to load details for this title right now. Please try again shortly.';
+  const btn = document.getElementById('watchlistBtn');
+  if (btn) {
+    btn.innerText = 'Retry';
+    btn.disabled = false;
+    btn.onclick = () => location.reload();
+  }
+}
+
 let loadedAnimeData = null;
 
-if (!animeId) location.href = '/';
-
 async function load() {
+  if (!animeId || !/^\d+$/.test(String(animeId))) {
+    location.href = '/';
+    return;
+  }
   try {
-    const fetchFn = window.safeJikanFetch || fetch;
-    const resData = await fetchFn(`https://api.jikan.moe/v4/anime/${animeId}`);
-    let data = resData.data ? (Array.isArray(resData.data) ? resData.data[0] : resData.data) : resData;
+    const resData = await fetchAnimeJson(`https://api.jikan.moe/v4/anime/${animeId}`);
+    let data = resData?.data ? (Array.isArray(resData.data) ? resData.data[0] : resData.data) : null;
     
+    // Only use fallback if it matches the exact requested mal_id (never swap in unrelated anime!)
     if (!data || !data.mal_id || typeof data.mal_id !== 'number') {
-      console.warn("Jikan API returned invalid anime structure for ID:", animeId, ". Engaging resilient fallback.");
       const fallbackList = window.FALLBACK_ANIME_CATALOG || [];
       const matchedFallback = fallbackList.find(a => a.mal_id == animeId);
-      data = matchedFallback || {
-        ...fallbackList[0],
-        mal_id: parseInt(animeId, 10) || 5114
-      };
+      if (matchedFallback) {
+        data = matchedFallback;
+      } else {
+        showAnimeLoadError(resData?.status === 404 ? 'This anime entry was not found.' : 'Could not fetch this anime from the API right now. Please retry.');
+        return;
+      }
     }
     
     loadedAnimeData = data;
@@ -567,7 +591,7 @@ async function load() {
         title: data.title_english || data.title || "Anime Details",
         score: data.score || "N/A",
         type: data.type || "TV",
-        imgUrl: data.images?.jpg?.small_image_url || data.images?.jpg?.image_url || "https://cdn.myanimelist.net/images/anime/1208/94745.jpg"
+        imgUrl: data.images?.jpg?.small_image_url || data.images?.jpg?.image_url || window.DEFAULT_POSTER_SVG
       });
       localStorage.setItem("anicrunch_history", JSON.stringify(filteredHistory.slice(0, 20)));
     } catch(err) { console.warn("Failed to write to watch history", err); }
@@ -577,23 +601,15 @@ async function load() {
     checkWatchlistStatus();
   } catch (e) {
     console.error("Error inside anime.html load:", e);
-    // Even in absolute unexpected error edge cases, render default fallback payload
     const fallbackList = window.FALLBACK_ANIME_CATALOG || [];
-    const data = fallbackList[0] || {
-      mal_id: 5114,
-      title: "Fullmetal Alchemist: Brotherhood",
-      title_english: "Fullmetal Alchemist: Brotherhood",
-      score: 9.1,
-      year: 2009,
-      type: "TV",
-      episodes: 64,
-      status: "Finished Airing",
-      synopsis: "Two brothers search for a Philosopher's Stone after an attempt to revive their deceased mother goes awry and leaves them in damaged physical forms.",
-      images: { jpg: { large_image_url: "https://cdn.myanimelist.net/images/anime/1208/94745l.jpg", image_url: "https://cdn.myanimelist.net/images/anime/1208/94745.jpg" } },
-      genres: [{ name: "Action" }, { name: "Adventure" }]
-    };
-    render(data);
-    loadExtras();
+    const matchedFallback = fallbackList.find(a => a.mal_id == animeId);
+    if (matchedFallback) {
+      loadedAnimeData = matchedFallback;
+      render(matchedFallback);
+      loadExtras();
+    } else {
+      showAnimeLoadError('Network error while loading anime details. Please try again.');
+    }
   }
 }
 
@@ -662,9 +678,12 @@ function render(data) {
   };
   schemaScript.textContent = JSON.stringify(animeSchema);
   
-  // Background & Poster
-  document.getElementById('bg').style.backgroundImage = `url('${data.images.jpg.large_image_url}')`;
-  document.getElementById('poster').src = data.images.jpg.large_image_url;
+  // Background & Poster (safe optional chaining)
+  const posterUrl = data.images?.jpg?.large_image_url || data.images?.jpg?.image_url || window.DEFAULT_POSTER_SVG;
+  document.getElementById('bg').style.backgroundImage = `url('${posterUrl}')`;
+  const posterImg = document.getElementById('poster');
+  posterImg.onerror = () => window.handleImageError(posterImg);
+  posterImg.src = posterUrl;
 
   // Header
   document.getElementById('title').innerText = displayTitle;
@@ -679,7 +698,8 @@ function render(data) {
 
   // Genres (safe: using textContent via createElement)
   const gDiv = document.getElementById('genres');
-  data.genres.forEach(g => {
+  gDiv.innerHTML = '';
+  (data.genres || []).forEach(g => {
     const span = document.createElement('span');
     span.className = 'genre-tag';
     span.textContent = g.name;
@@ -711,18 +731,24 @@ function render(data) {
   }
   
   // Buttons
-  document.getElementById('malLink').href = data.url;
+  document.getElementById('malLink').href = data.url || `https://myanimelist.net/anime/${data.mal_id}`;
 
-  // Trailer Logic
+  // Trailer Logic (supports both youtube_id and embed_url)
   const tBtn = document.getElementById('trailerBtn');
-  if (data.trailer?.youtube_id) {
-    trailerId = data.trailer.youtube_id;
+  let ytId = data.trailer?.youtube_id || null;
+  if (!ytId && data.trailer?.embed_url) {
+    const m = data.trailer.embed_url.match(/\/embed\/([A-Za-z0-9_-]{6,})/);
+    if (m) ytId = m[1];
+  }
+  if (ytId) {
+    trailerId = ytId;
     tBtn.style.display = 'inline-flex';
     document.getElementById('trailerSection').style.display = 'block';
     
     // Inline Player
     const thumb = document.getElementById('trailerThumb');
-    thumb.style.backgroundImage = `url('${data.trailer.images.maximum_image_url}')`;
+    const thumbUrl = data.trailer?.images?.maximum_image_url || data.trailer?.images?.large_image_url || `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`;
+    thumb.style.backgroundImage = `url('${thumbUrl}')`;
     thumb.onclick = () => {
       thumb.style.display = 'none';
       document.getElementById('trailerFrame').src = `https://www.youtube.com/embed/${trailerId}?autoplay=1`;
@@ -732,12 +758,14 @@ function render(data) {
     tBtn.style.display = 'inline-flex';
     tBtn.innerText = 'Search Trailer';
     tBtn.className = 'btn btn-search'; // Darker style
-    tBtn.onclick = () => window.open(`https://www.youtube.com/results?search_query=${encodeURIComponent(displayTitle + ' anime trailer')}`, '_blank');
+    tBtn.onclick = () => window.open(`https://www.youtube.com/results?search_query=${encodeURIComponent(displayTitle + ' anime trailer')}`, '_blank', 'noopener,noreferrer');
   }
 }
 
 async function checkWatchlistStatus() {
   try {
+    const session = typeof window.getSessionUser === 'function' ? await window.getSessionUser() : null;
+    if (session && !session.user) return;
     const res = await fetch(`${API_BASE}/api/watchlist`, { credentials: 'include' });
     if (res.ok) {
       const items = await res.json();
@@ -789,14 +817,17 @@ document.getElementById('watchlistBtn').onclick = async function() {
   }
 };
 
-// Load Extras
+// Load Extras in parallel instead of a 4-step sequential waterfall
 async function loadExtras() {
-  const fetchFn = window.safeJikanFetch || fetch;
+  const [charRes, recRes, streamRes] = await Promise.allSettled([
+    fetchAnimeJson(`https://api.jikan.moe/v4/anime/${animeId}/characters`),
+    fetchAnimeJson(`https://api.jikan.moe/v4/anime/${animeId}/recommendations`),
+    fetchAnimeJson(`https://api.jikan.moe/v4/anime/${animeId}/streaming`),
+    loadEpisodeHistory(1)
+  ]);
 
-  try {
-    // Characters
-    const cData = await fetchFn(`https://api.jikan.moe/v4/anime/${animeId}/characters`);
-    const charList = Array.isArray(cData.data) ? cData.data : [];
+  if (charRes.status === 'fulfilled') {
+    const charList = Array.isArray(charRes.value?.data) ? charRes.value.data : [];
     if (charList.length) {
       document.getElementById('charSection').style.display = 'block';
       const list = document.getElementById('charList');
@@ -808,8 +839,10 @@ async function loadExtras() {
         
         const img = document.createElement('img');
         img.className = 'char-img';
-        img.src = c.character.images?.jpg?.image_url || '';
+        img.src = c.character.images?.jpg?.image_url || window.DEFAULT_POSTER_SVG;
         img.alt = c.character.name || 'Character';
+        img.loading = 'lazy';
+        img.onerror = () => window.handleImageError(img);
         
         const nameDiv = document.createElement('div');
         nameDiv.className = 'char-name';
@@ -825,76 +858,73 @@ async function loadExtras() {
         list.appendChild(card);
       });
     }
-  } catch (_) {}
+  }
 
-  try {
-    // Recommendations
-    const rData = await fetchFn(`https://api.jikan.moe/v4/anime/${animeId}/recommendations`);
-    const recList = Array.isArray(rData.data) ? rData.data : [];
+  if (recRes.status === 'fulfilled') {
+    const recList = Array.isArray(recRes.value?.data) ? recRes.value.data : [];
     if (recList.length) {
       document.getElementById('recSection').style.display = 'block';
       const list = document.getElementById('recList');
       list.innerHTML = '';
       recList.slice(0, 10).forEach(r => {
         if (!r.entry) return;
+        const entryTitle = r.entry.title || 'Anime';
         const div = document.createElement('div');
         div.className = 'rec-card';
         
         const img = document.createElement('img');
         img.className = 'rec-img';
-        img.src = r.entry.images?.jpg?.image_url || '';
-        img.alt = r.entry.title || 'Recommendation';
+        img.src = r.entry.images?.jpg?.image_url || window.DEFAULT_POSTER_SVG;
+        img.alt = entryTitle;
+        img.loading = 'lazy';
+        img.onerror = () => window.handleImageError(img);
         
         const titleDiv = document.createElement('div');
         titleDiv.className = 'rec-title';
-        titleDiv.textContent = r.entry.title;
+        titleDiv.textContent = entryTitle;
         
         div.appendChild(img);
         div.appendChild(titleDiv);
         div.onclick = () => {
-          const slug = r.entry.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
+          const slug = entryTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
           location.href = `/anime/${r.entry.mal_id}-${slug || 'details'}`;
         };
         list.appendChild(div);
       });
     }
-  } catch (_) {}
+  }
 
-  try {
-    // Streaming (safe: using createElement)
-    const sData = await fetchFn(`https://api.jikan.moe/v4/anime/${animeId}/streaming`);
-    const streamList = Array.isArray(sData.data) ? sData.data : [];
+  if (streamRes.status === 'fulfilled') {
+    const streamList = Array.isArray(streamRes.value?.data) ? streamRes.value.data : [];
     if (streamList.length) {
       document.getElementById('streamingBox').style.display = 'block';
       const list = document.getElementById('streamList');
       list.innerHTML = '';
       streamList.forEach(s => {
+        if (!s.url || !/^https?:\/\//i.test(s.url)) return;
         const a = document.createElement('a');
         a.href = s.url;
         a.target = '_blank';
+        a.rel = 'noopener noreferrer';
         a.className = 'stream-btn';
         a.textContent = `▶ ${s.name}`;
         list.appendChild(a);
       });
     }
-  } catch (_) {}
-
-  // Episodes History
-  loadEpisodeHistory(1);
+  }
 }
 
 let episodePage = 1;
 async function loadEpisodeHistory(page) {
   try {
-    const fetchFn = window.safeJikanFetch || fetch;
-    const epData = await fetchFn(`https://api.jikan.moe/v4/anime/${animeId}/episodes?page=${page}`);
-    const epList = Array.isArray(epData.data) ? epData.data : [];
+    const epData = await fetchAnimeJson(`https://api.jikan.moe/v4/anime/${animeId}/episodes?page=${page}`);
+    const epList = Array.isArray(epData?.data) ? epData.data : [];
     if (epList.length) {
       document.getElementById('episodesSection').style.display = 'block';
       const list = document.getElementById('episodeList');
-      const hasNext = epData.pagination?.has_next_page || false;
+      const hasNext = Boolean(epData.pagination?.has_next_page);
 
-      epData.data.forEach(ep => {
+      epList.forEach(ep => {
         const item = document.createElement('div');
         item.className = 'episode-history-item';
 
@@ -903,14 +933,16 @@ async function loadEpisodeHistory(page) {
         if (ep.recap) tags += '<span class="ep-tag recap">Recap</span>';
 
         const airedDate = ep.aired ? new Date(ep.aired).toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' }) : '';
+        const safeEpTitle = escapeHtml(ep.title || 'Episode ' + ep.mal_id);
+        const safeJpTitle = ep.title_japanese ? `<div class="ep-title-jp">${escapeHtml(ep.title_japanese)}</div>` : '';
 
         item.innerHTML = `
-          <span class="ep-number">EP ${ep.mal_id}</span>
+          <span class="ep-number">EP ${escapeHtml(String(ep.mal_id))}</span>
           <div class="ep-info">
-            <div class="ep-title">${ep.title || 'Episode ' + ep.mal_id}</div>
-            ${ep.title_japanese ? `<div class="ep-title-jp">${ep.title_japanese}</div>` : ''}
+            <div class="ep-title">${safeEpTitle}</div>
+            ${safeJpTitle}
           </div>
-          ${airedDate ? `<span class="ep-aired">${airedDate}</span>` : ''}
+          ${airedDate ? `<span class="ep-aired">${escapeHtml(airedDate)}</span>` : ''}
           ${tags}
         `;
         list.appendChild(item);
@@ -950,13 +982,18 @@ function closeModal() {
   setTimeout(() => document.getElementById('modalFrame').src = '', 300);
 }
 
-// Lightweight scroll parallax effect for the cinematic blurred backdrop
+// rAF-throttled scroll parallax effect for the cinematic blurred backdrop
+let bgScrollTicking = false;
 window.addEventListener('scroll', () => {
-  const bg = document.getElementById('bg');
-  if (bg) {
-    const yOffset = window.pageYOffset;
-    bg.style.transform = `translateY(${yOffset * 0.28}px)`;
-  }
+  if (bgScrollTicking) return;
+  bgScrollTicking = true;
+  requestAnimationFrame(() => {
+    const bg = document.getElementById('bg');
+    if (bg) {
+      bg.style.transform = `translate3d(0, ${window.pageYOffset * 0.2}px, 0)`;
+    }
+    bgScrollTicking = false;
+  });
 }, { passive: true });
 
 load();

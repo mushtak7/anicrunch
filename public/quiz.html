@@ -13,6 +13,7 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="manifest" href="/manifest.json">
   <link rel="stylesheet" href="/style.css">
+  <script src="/api-client.js"></script>
   <script src="/layout.js"></script>
   <style>
     .quiz-page { 
@@ -346,19 +347,17 @@
   let userAnswers = []; // Array of { questionId, selectedOptionIndex }
 
   document.addEventListener("DOMContentLoaded", () => {
-    // Auth Check
-    fetch(`${API_BASE}/api/me`, { credentials: "include" })
-      .then(r => r.json())
+    // Auth Check (deduplicated)
+    (typeof window.getSessionUser === 'function' ? window.getSessionUser() : fetch(`${API_BASE}/api/me`, { credentials: "include" }).then(r => r.json()).catch(() => ({})))
       .then(d => {
         const authArea = document.getElementById("authArea");
-        if (d.user) {
+        if (d && d.user) {
           authArea.innerHTML = `<span style="color:var(--muted)">${escapeHtml(d.user.username)}</span> <button class="auth-link" style="background: none; border: none; color: var(--accent); cursor: pointer; margin-left: 10px;" onclick="logout()">Logout</button>`;
           loadQuizChallenge();
         } else {
           showLoginMessage();
         }
-      })
-      .catch(() => showLoginMessage());
+      });
 
     loadLeaderboard();
   });
@@ -530,18 +529,23 @@
     startQuizCooldownTimer();
   }
 
+  let quizTimerInterval = null;
   function startQuizCooldownTimer() {
     const timerEl = document.getElementById('quizTimerDisplay');
     if (!timerEl) return;
+    if (quizTimerInterval) clearInterval(quizTimerInterval);
 
     function tick() {
       const now = new Date();
-      // Server rolls over at UTC midnight (Date.now() / 86400000)
+      // Server uses UTC date strings (YYYY-MM-DD)
       const nextUtcMidnight = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1));
       const diffMs = nextUtcMidnight.getTime() - now.getTime();
       
       if (diffMs <= 0) {
-        location.reload();
+        clearInterval(quizTimerInterval);
+        quizTimerInterval = null;
+        timerEl.innerText = "00:00:00";
+        loadQuizChallenge();
         return;
       }
       
@@ -554,7 +558,7 @@
     }
     
     tick();
-    setInterval(tick, 1000);
+    quizTimerInterval = setInterval(tick, 1000);
   }
 
   function shareResults(score) {

@@ -13,7 +13,8 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="manifest" href="/manifest.json">
   <link rel="stylesheet" href="/style.css">
-  <script src="/layout.js" defer></script>
+  <script src="/api-client.js"></script>
+  <script src="/layout.js"></script>
   <style>
     /* Schedule Specific Styles */
     .schedule-page { min-height: 100vh; }
@@ -150,9 +151,10 @@
 <script>
   // Page specific init
   document.addEventListener('DOMContentLoaded', () => {
-    // Determine today's day
+    // Determine today's day in JST to match Jikan broadcast schedules
     const days = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
-    const today = days[new Date().getDay()];
+    const jstNow = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Tokyo" }));
+    const today = days[jstNow.getDay()];
     loadSchedule(today);
   });
 </script>

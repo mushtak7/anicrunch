@@ -186,17 +186,37 @@ function escapeHtml(text) {
   let currentPage = 1;
   let hasMore = true;
   let isLoading = false;
+  let filterRequestSeq = 0;
+
+  async function fetchCatalogJson(url) {
+    if (typeof window.safeJikanFetch === 'function') {
+      return window.safeJikanFetch(url, { priority: 'critical' });
+    }
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  }
 
   document.addEventListener("DOMContentLoaded", () => {
-    // Auth Check
-    fetch(`${API_BASE}/api/me`, { credentials: "include" })
-      .then(r => r.json())
+    // Auth Check (deduplicated)
+    (typeof window.getSessionUser === 'function' ? window.getSessionUser() : fetch(`${API_BASE}/api/me`, { credentials: "include" }).then(r => r.json()).catch(() => ({})))
       .then(d => {
         const authArea = document.getElementById("authArea");
-        if (d.user && authArea) {
+        if (d && d.user && authArea) {
           authArea.innerHTML = `<span style="color:var(--muted)">${escapeHtml(d.user.username)}</span>`;
         }
-      }).catch(() => {});
+      });
+
+    // Allow pressing Enter in keyword search input
+    const searchEl = document.getElementById("catalogSearch");
+    if (searchEl) {
+      searchEl.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          applyCatalogFilters();
+        }
+      });
+    }
 
     // Initial load
     applyCatalogFilters();
@@ -205,16 +225,18 @@ function escapeHtml(text) {
   function applyCatalogFilters() {
     currentPage = 1;
     hasMore = true;
+    isLoading = false;
+    filterRequestSeq++;
     document.getElementById("catalogGrid").innerHTML = `
       <div style="grid-column: 1/-1; padding: 40px 0; text-align: center; color: var(--muted);">
         ⏳ Loading filter results...
       </div>
     `;
     document.getElementById("catalogLoadMoreContainer").innerHTML = "";
-    loadCatalogPage();
+    loadCatalogPage(filterRequestSeq);
   }
 
-  async function loadCatalogPage() {
+  async function loadCatalogPage(reqSeq = filterRequestSeq, loadMoreBtn = null) {
     if (isLoading || !hasMore) return;
     isLoading = true;
 
@@ -239,15 +261,19 @@ function escapeHtml(text) {
     if (status) url += `&status=${status}`;
     if (sort) {
       url += `&order_by=${sort}`;
-      url += (sort === 'title') ? `&sort=asc` : `&sort=desc`;
+      // Jikan popularity is a rank (#1 = most popular), so popularity & title sort ASC, score sorts DESC
+      url += (sort === 'score') ? `&sort=desc` : `&sort=asc`;
     } else {
-      url += `&order_by=popularity&sort=desc`;
+      url += `&order_by=popularity&sort=asc`;
     }
 
     try {
-      const fetchFn = window.safeJikanFetch || fetch;
-      const resData = await fetchFn(url);
-      const json = resData.data ? resData : { data: resData, pagination: { has_next_page: false } };
+      const resData = await fetchCatalogJson(url);
+      if (reqSeq !== filterRequestSeq) return; // Stale response
+
+      const json = (resData && typeof resData === 'object' && 'data' in resData)
+        ? resData
+        : { data: Array.isArray(resData) ? resData : [], pagination: { has_next_page: false } };
       const data = Array.isArray(json.data) ? json.data : [];
       const pagination = json.pagination || { has_next_page: false };
 
@@ -270,11 +296,11 @@ function escapeHtml(text) {
         const card = document.createElement("div");
         card.className = "anime-card";
         
-        const title = anime.title_english || anime.title;
-        const score = anime.score || "N/A";
-        const year = anime.year || "N/A";
-        const type = anime.type || "TV";
-        const imgUrl = anime.images?.jpg?.large_image_url || anime.images?.jpg?.image_url || window.DEFAULT_POSTER_SVG;
+        const title = anime.title_english || anime.title || 'Untitled';
+        const score = escapeHtml(String(anime.score || "N/A"));
+        const year = escapeHtml(String(anime.year || "N/A"));
+        const type = escapeHtml(String(anime.type || "TV"));
+        const imgUrl = escapeHtml(anime.images?.jpg?.large_image_url || anime.images?.jpg?.image_url || window.DEFAULT_POSTER_SVG);
 
         const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
         const animeUrl = `/anime/${anime.mal_id}-${slug || 'details'}`;
@@ -297,11 +323,10 @@ function escapeHtml(text) {
         grid.appendChild(card);
       });
 
-      hasMore = pagination.has_next_page;
+      hasMore = Boolean(pagination.has_next_page);
       currentPage++;
       isLoading = false;
 
-      // Render load more button if pagination has next page
       if (hasMore) {
         renderLoadMoreButton();
       } else {
@@ -309,10 +334,14 @@ function escapeHtml(text) {
       }
 
     } catch (e) {
+      if (reqSeq !== filterRequestSeq) return;
       console.error(e);
       isLoading = false;
       if (currentPage === 1) {
         grid.innerHTML = `<div style="grid-column: 1/-1; text-align: center; color: var(--error); padding: 40px 0;">Failed to load catalog data.</div>`;
+      } else if (loadMoreBtn) {
+        loadMoreBtn.textContent = "Retry Load More";
+        loadMoreBtn.disabled = false;
       }
     }
   }
@@ -328,7 +357,7 @@ function escapeHtml(text) {
     btn.onclick = () => {
       btn.textContent = "Loading...";
       btn.disabled = true;
-      loadCatalogPage();
+      loadCatalogPage(filterRequestSeq, btn);
     };
     container.appendChild(btn);
   }
