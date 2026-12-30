@@ -656,7 +656,7 @@
   }
 
   function getCacheKey(url) {
-    return `anicrunch_cache_${url}`;
+    return `anicrunch_cache_v2_${url}`;
   }
 
   function getFromCache(url) {
@@ -1033,7 +1033,7 @@
   function buildProxyUrl(url) {
     const apiBase = (typeof window !== 'undefined' && typeof window.API_BASE === 'string') ? window.API_BASE : '';
     const jikanPath = url.replace('https://api.jikan.moe/v4/', '');
-    return apiBase ? `${apiBase}/api/jikan/${jikanPath}` : `/api/jikan/${jikanPath}`;
+    return apiBase ? `${apiBase}/api/jikan/${jikanPath}` : `${window.location.origin}/api/jikan/${jikanPath}`;
   }
 
   /**
@@ -1067,10 +1067,9 @@
         // 3. Try same-origin / configured backend proxy first
         const proxyUrl = buildProxyUrl(url);
         let proxySucceeded = false;
-
         if (typeof window !== 'undefined' && window.location && window.location.protocol !== 'file:') {
           try {
-            const proxyResponse = await fetchWithRetry(proxyUrl, { ...options, timeout: 5500 }, 1);
+            const proxyResponse = await fetchWithRetry(proxyUrl, { ...options, timeout: 8000 }, 1);
             if (proxyResponse && proxyResponse.status === 404) {
               proxySucceeded = true;
               return { data: null, pagination: { has_next_page: false }, status: 404 };

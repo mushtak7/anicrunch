@@ -1,6 +1,9 @@
 // Define global API_BASE in a single shared location
-// Use same-origin "" on HTTP/HTTPS so Vercel's /api/* rewrite keeps auth cookies first-party
-window.API_BASE = location.protocol === "file:" ? "https://anicrunch-backend.onrender.com" : "";
+// Use same-origin /api proxy on Vercel & local Express so auth cookies stay first-party;
+// preserve an explicit window.API_BASE override for alternate hosting setups.
+window.API_BASE = typeof window.API_BASE === "string"
+  ? window.API_BASE
+  : (typeof location !== "undefined" && location.protocol === "file:" ? "https://anicrunch-backend.onrender.com" : "");
 
 // Shared deduplicated session lookup (prevents 2-3 duplicate /api/me requests per page load)
 let sessionPromise = null;

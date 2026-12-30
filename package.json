@@ -5,6 +5,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
+    "test": "node --test tests/*.test.js",
     "dev": "npx cross-env NODE_ENV=development node server.js"
   },
   "engines": {
