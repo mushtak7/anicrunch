@@ -2,6 +2,7 @@ require("dotenv").config();
 
 const express = require("express");
 const { fetchUpstream } = require("./lib/upstream");
+const { fetchAniListFallback } = require("./lib/anilist");
 const path = require("path");
 const crypto = require("crypto");
 const session = require("express-session");
@@ -190,6 +191,32 @@ const ALLOWED_JIKAN_ROOTS = new Set([
 
 let jikanSlotChain = Promise.resolve();
 let lastJikanDispatch = 0;
+let jikanConsecutiveFailures = 0;
+let jikanCircuitOpenUntil = 0;
+const JIKAN_CIRCUIT_THRESHOLD = 2;
+const JIKAN_CIRCUIT_COOLDOWN = 60 * 1000; // 60 seconds before re-probing Jikan
+
+function isJikanCircuitOpen() {
+  if (jikanConsecutiveFailures < JIKAN_CIRCUIT_THRESHOLD) return false;
+  if (Date.now() > jikanCircuitOpenUntil) {
+    jikanConsecutiveFailures = 0;
+    return false;
+  }
+  return true;
+}
+
+function recordJikanFailure(err) {
+  if (err && err.status && err.status >= 400 && err.status < 500 && err.status !== 429) return;
+  jikanConsecutiveFailures++;
+  if (jikanConsecutiveFailures >= JIKAN_CIRCUIT_THRESHOLD) {
+    jikanCircuitOpenUntil = Date.now() + JIKAN_CIRCUIT_COOLDOWN;
+    console.warn(`[Jikan Circuit] Open for ${JIKAN_CIRCUIT_COOLDOWN / 1000}s; routing traffic to AniList fallback.`);
+  }
+}
+
+function recordJikanSuccess() {
+  jikanConsecutiveFailures = 0;
+}
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
   const controller = new AbortController();
@@ -253,39 +280,54 @@ function buildCanonicalQueryString(queryObj) {
 }
 
 async function fetchJikanWithRetry(url, retries = 2) {
+  if (isJikanCircuitOpen()) {
+    const err = new Error("Jikan circuit breaker open");
+    err.circuitOpen = true;
+    throw err;
+  }
   let lastError = null;
   for (let attempt = 0; attempt < retries; attempt++) {
     try {
       await acquireJikanSlot();
       const response = await fetchUpstream(url, {
-        signal: AbortSignal.timeout(4500)
+        signal: AbortSignal.timeout(4000)
       });
 
       if (response.status === 429 || response.status === 503 || response.status === 504) {
         const retryAfter = parseInt(response.headers.get("retry-after") || "0", 10);
         const backoff = retryAfter > 0
-          ? Math.min(retryAfter * 1000, 5000)
-          : Math.pow(2, attempt) * 1000 + Math.random() * 400;
+          ? Math.min(retryAfter * 1000, 3000)
+          : Math.pow(2, attempt) * 600 + Math.random() * 250;
         console.warn(`[Jikan Proxy] Status ${response.status} for ${url}, retrying in ${Math.round(backoff)}ms (${attempt + 1}/${retries})`);
-        await new Promise(r => setTimeout(r, backoff));
-        continue;
+        if (attempt < retries - 1) {
+          await new Promise(r => setTimeout(r, backoff));
+          continue;
+        }
+        const err = new Error(`HTTP ${response.status}`);
+        err.status = response.status;
+        recordJikanFailure(err);
+        throw err;
       }
 
       if (!response.ok) {
         const err = new Error(`HTTP ${response.status}`);
         err.status = response.status;
+        if (response.status >= 500) recordJikanFailure(err);
         throw err;
       }
 
+      recordJikanSuccess();
       return await response.json();
     } catch (err) {
       lastError = err;
-      if (err.status && err.status >= 400 && err.status < 500) {
+      if (err.status && err.status >= 400 && err.status < 500 && err.status !== 429) {
         throw err;
       }
-      if (attempt < retries - 1) {
-        await new Promise(r => setTimeout(r, 800 * (attempt + 1)));
+      recordJikanFailure(err);
+      if (isJikanCircuitOpen() || attempt >= retries - 1) {
+        break;
       }
+      await new Promise(r => setTimeout(r, 500 * (attempt + 1)));
     }
   }
   throw lastError || new Error("All retries failed");
@@ -342,10 +384,24 @@ app.get("/api/jikan/*", async (req, res) => {
       : await fetchJikanDedup(cacheKey, jikanUrl, jikanPath, 2);
     return res.json(json);
   } catch (err) {
-    console.error(`[Jikan Proxy] Failed to fetch ${jikanUrl}:`, err.message);
+    console.warn(`[Jikan Proxy] Primary failed for ${jikanPath} (${err.message}); trying AniList fallback.`);
     if (!isRandom) {
       const stale = getJikanCache(cacheKey);
       if (stale) return res.json(stale.data);
+    }
+    if (err.status !== 404) {
+      try {
+        const aniData = await fetchAniListFallback(jikanPath, req.query);
+        if (isCacheableJikanPayload(aniData, jikanPath)) {
+          setJikanCache(cacheKey, aniData);
+        }
+        return res.json(aniData);
+      } catch (aniErr) {
+        if (aniErr.status === 404) {
+          return res.status(404).json({ data: null, pagination: { has_next_page: false } });
+        }
+        console.error(`[AniList Fallback] Failed for ${jikanPath}:`, aniErr.message);
+      }
     }
     const status = err.status === 404 ? 404 : 502;
     return res.status(status).json({
@@ -1720,6 +1776,7 @@ app.get("/api/music/themes/:identifier", async (req, res) => {
         const jikanPath = `anime/${malId}/full`;
         const jikanUrl = `https://api.jikan.moe/v4/${jikanPath}`;
         metadataPromise = fetchJikanDedup(jikanUrl, jikanUrl, jikanPath, 1)
+          .catch(() => fetchAniListFallback(`anime/${malId}`, {}))
           .then(json => {
             if (json?.data) setMemCache(musicCache.jikan, `anime_${malId}`, json.data, 3600);
             return json?.data || null;
@@ -1954,7 +2011,9 @@ app.get("/api/music/search", async (req, res) => {
     const jikanSearchPath = "anime";
     const jikanSearchQs = buildCanonicalQueryString({ q: cleanQ, limit: 10, sfw: "true" });
     const jikanSearchUrl = `https://api.jikan.moe/v4/${jikanSearchPath}?${jikanSearchQs}`;
-    const jikanPromise = fetchJikanDedup(jikanSearchUrl, jikanSearchUrl, jikanSearchPath, 2)
+    const jikanPromise = fetchJikanDedup(jikanSearchUrl, jikanSearchUrl, jikanSearchPath, 1)
+      .catch(() => fetchAniListFallback("anime", { q: cleanQ, limit: 10 }))
+      .catch(() => ({ data: [] }))
       .then(j => (j?.data || []).map(a => ({
         mal_id: a.mal_id,
         slug: null,
@@ -2114,8 +2173,12 @@ app.get("/api/music/discovery", async (req, res) => {
     const seasonalQs = buildCanonicalQueryString({ limit: 18 });
     const seasonalUrl = `https://api.jikan.moe/v4/seasons/now?${seasonalQs}`;
 
-    const topPromise = fetchJikanDedup(topUrl, topUrl, "top/anime", 2).catch(() => ({ data: [] }));
-    const seasonalPromise = fetchJikanDedup(seasonalUrl, seasonalUrl, "seasons/now", 2).catch(() => ({ data: [] }));
+    const topPromise = fetchJikanDedup(topUrl, topUrl, "top/anime", 1)
+      .catch(() => fetchAniListFallback("top/anime", { filter: "bypopularity", limit: 18 }))
+      .catch(() => ({ data: [] }));
+    const seasonalPromise = fetchJikanDedup(seasonalUrl, seasonalUrl, "seasons/now", 1)
+      .catch(() => fetchAniListFallback("seasons/now", { limit: 18 }))
+      .catch(() => ({ data: [] }));
 
     const [topJson, seasonalJson] = await Promise.all([topPromise, seasonalPromise]);
     
@@ -2339,11 +2402,17 @@ app.get("/api/search", async (req, res) => {
   const searchUrl = `https://api.jikan.moe/v4/${jikanPath}?${qs}`;
 
   try {
-    const json = await fetchJikanDedup(searchUrl, searchUrl, jikanPath, 2);
+    const json = await fetchJikanDedup(searchUrl, searchUrl, jikanPath, 1);
     return res.json({ data: Array.isArray(json?.data) ? json.data : [] });
   } catch (err) {
-    console.error("Search proxy error:", err.message);
-    return res.status(502).json({ data: [], isFallback: true, message: "Search service temporarily unavailable" });
+    console.warn("Search primary failed, trying AniList fallback:", err.message);
+    try {
+      const ani = await fetchAniListFallback("anime", { q: query, limit: 24 });
+      return res.json({ data: Array.isArray(ani?.data) ? ani.data : [], source: "anilist" });
+    } catch (aniErr) {
+      console.error("Search fallback error:", aniErr.message);
+      return res.status(502).json({ data: [], isFallback: true, message: "Search service temporarily unavailable" });
+    }
   }
 });
 

@@ -505,8 +505,8 @@ header input:focus {
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
-  padding: 60px 80px;
-  max-width: 650px;
+  padding: 60px 96px;
+  max-width: 680px;
   height: 100%;
 }
 
@@ -804,13 +804,13 @@ header input:focus {
   min-width: 0;
 }
 
-.right {
+.layout > .right {
   position: sticky;
   top: 120px;
   height: fit-content;
 }
 
-.right > h2 {
+.layout > .right > h2 {
   font-size: 22px;
   margin: 0 0 24px 0;
   font-weight: 700;
@@ -1821,7 +1821,7 @@ header input:focus {
     padding: 20px;
   }
 
-  .right {
+  .layout > .right {
     position: relative;
     top: 0;
   }
@@ -3493,8 +3493,27 @@ body.theme-light .autocomplete-title {
   top: 0;
   height: 100vh;
   overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
   z-index: 1001;
   transition: transform 0.3s cubic-bezier(0.16, 1, 0.3, 1), width 0.3s;
+}
+
+.sidebar-nav::-webkit-scrollbar {
+  width: 6px;
+}
+
+.sidebar-nav::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.sidebar-nav::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+}
+
+.sidebar-nav::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
 }
 
 .sidebar-brand {

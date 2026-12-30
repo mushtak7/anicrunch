@@ -642,11 +642,11 @@
   let lastRequestTime = 0;
   let schedulerRunning = false;
 
-  // Circuit breaker state (tracks direct upstream failures only)
+  // Circuit breaker state (trips quickly so unreachable/blocked Jikan won't stall every section)
   let consecutiveUpstreamFailures = 0;
-  const MAX_CONSECUTIVE_FAILURES = 6;
+  const MAX_CONSECUTIVE_FAILURES = 2;
   let circuitBreakerResetTime = 0;
-  const CIRCUIT_BREAKER_COOLDOWN = 20000; // 20 seconds
+  const CIRCUIT_BREAKER_COOLDOWN = 60000; // 60 seconds
 
   // Request deduplication
   const inflightRequests = new Map();
@@ -1094,11 +1094,11 @@
           }
         }
 
-        // 4. Direct Jikan API via shared rate-limited scheduler
+        // 4. Direct Jikan API via shared rate-limited scheduler (single fast try when proxy already failed)
         if (!proxySucceeded && !isCircuitBreakerOpen()) {
           try {
             const directResponse = await throttledFetchLane(
-              () => fetchWithRetry(url, { ...options, timeout: 7000 }, directRetries),
+              () => fetchWithRetry(url, { ...options, timeout: 4500 }, 1),
               priority
             );
             if (directResponse && directResponse.status === 404) {

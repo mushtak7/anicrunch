@@ -1,5 +1,5 @@
 // IMPORTANT: Bump this version string on every release to bust the cache
-const CACHE_NAME = "anicrunch-v4";
+const CACHE_NAME = "anicrunch-v5";
 const ASSETS_TO_CACHE = [
   "/",
   "/index.html",
