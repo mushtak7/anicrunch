@@ -1553,24 +1553,32 @@
       if (res.ok) {
         const data = await res.json();
         currentHeroAnime = data.anime;
-        const opTrack = (data.tracks || []).find(t => t.themeType === 'OP') || data.tracks[0];
+        const tracks = data.tracks || [];
+        const opTrack = tracks.find(t => t.themeType === 'OP' && (t.audioUrl || t.videoUrl))
+          || tracks.find(t => t.audioUrl || t.videoUrl)
+          || tracks[0];
         currentHeroTrack = opTrack;
 
         if (opTrack) {
+          const opIndex = Math.max(0, tracks.indexOf(opTrack));
           updateHeroDisplay(opTrack, data.anime, false);
 
+          const watchBtn = document.getElementById("heroWatchVideoBtn");
+          if (watchBtn) watchBtn.style.display = opTrack.videoUrl ? "" : "none";
+
           document.getElementById("heroPlayBtn").onclick = () => {
-            const isPlaying = typeof window.isThemePlayerPlaying === 'function' && window.isThemePlayerPlaying();
             const cur = typeof window.getCurrentThemeTrack === 'function' ? window.getCurrentThemeTrack() : null;
             if (cur && cur.title === opTrack.title) {
               window.togglePlayerPlay();
             } else {
-              window.playThemeTrack(opTrack, data.tracks, 0, false);
+              window.playThemeTrack(opTrack, tracks, opIndex, false);
             }
           };
-          document.getElementById("heroWatchVideoBtn").onclick = () => {
-            window.playThemeTrack(opTrack, data.tracks, 0, true);
-          };
+          if (watchBtn) {
+            watchBtn.onclick = () => {
+              window.playThemeTrack(opTrack, tracks, opIndex, true);
+            };
+          }
           document.getElementById("heroExploreBtn").onclick = () => {
             openThemeDrawer(targetMalId);
           };
@@ -1578,12 +1586,11 @@
             playSurpriseTheme();
           };
           document.getElementById("heroTurntable").onclick = () => {
-            const isPlaying = typeof window.isThemePlayerPlaying === 'function' && window.isThemePlayerPlaying();
             const cur = typeof window.getCurrentThemeTrack === 'function' ? window.getCurrentThemeTrack() : null;
             if (cur) {
               window.togglePlayerPlay();
             } else {
-              window.playThemeTrack(opTrack, data.tracks, 0, false);
+              window.playThemeTrack(opTrack, tracks, opIndex, false);
             }
           };
         }
@@ -1599,7 +1606,11 @@
     document.getElementById("heroArtistName").textContent = `by ${track.artist || 'Unknown Artist'}`;
     document.getElementById("heroAnimeName").textContent = anime?.title || track.animeTitle || "Anime";
     document.getElementById("heroThemeType").textContent = track.themeLabel || track.themeType || "Theme";
-    document.getElementById("heroQualityTag").textContent = track.resolution ? `${track.resolution} Creditless` : "Creditless HD";
+    document.getElementById("heroQualityTag").textContent = track.isCreditless
+      ? `${track.resolution || 'HD'} Creditless`
+      : (track.resolution || (track.source === 'itunes' ? '30s Preview' : 'HD Audio'));
+    const watchBtn = document.getElementById("heroWatchVideoBtn");
+    if (watchBtn) watchBtn.style.display = track.videoUrl ? "" : "none";
 
     const poster = anime?.images?.jpg?.large_image_url || anime?.images?.jpg?.image_url || track.artwork || "/favicon.png";
     document.getElementById("heroBackdrop").style.backgroundImage = `url('${poster}')`;
@@ -1633,7 +1644,7 @@
       eq.classList.remove("active");
       statusText.textContent = "Featured Theme Spotlight";
       playIcon.textContent = "▶";
-      playText.textContent = "Play Full Song";
+      playText.textContent = track.source === 'itunes' ? "Play Preview" : "Play Full Song";
     }
   }
 
@@ -1916,7 +1927,11 @@
             </div>
           `;
           showLoungeToast("Radio Stream Connected");
+        } else {
+          grid.innerHTML = `<div style="grid-column: 1/-1; padding: 40px; text-align: center; color: var(--muted);">Radio tracks are temporarily unavailable. Please try again in a moment.</div>`;
         }
+      } else {
+        grid.innerHTML = `<div style="grid-column: 1/-1; padding: 40px; text-align: center; color: var(--error);">Radio stream returned an error. Please try again.</div>`;
       }
     } catch (err) {
       grid.innerHTML = `<div style="grid-column: 1/-1; padding: 40px; text-align: center; color: var(--error);">Error connecting to radio stream.</div>`;

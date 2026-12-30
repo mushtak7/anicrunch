@@ -60,6 +60,37 @@ test('music themes remain playable when Jikan rejects the metadata request', asy
   } finally { global.fetch = nativeFetch; }
 });
 
+test('music themes and radio fall back to filtered iTunes previews when AnimeThemes returns 503', async () => {
+  global.fetch = async url => {
+    if (url.includes('api.jikan.moe')) throw new Error('upstream unavailable');
+    if (url.includes('graphql.anilist.co')) return json({data: {Media: {
+      idMal: 40748, title: {romaji: 'Jujutsu Kaisen', english: 'Jujutsu Kaisen'},
+      coverImage: {large: 'https://s4.anilist.co/jjk.jpg'}, averageScore: 86, episodes: 24,
+      studios: {nodes: [{name: 'MAPPA'}]}, genres: ['Action']
+    }}});
+    if (url.includes('api.animethemes.moe')) return new Response('Service Unavailable', {status: 503});
+    if (url.includes('itunes.apple.com')) return json({results: [
+      {trackName: 'Kaikai Kitan (Karaoke Version)', artistName: 'Karaoke Band', previewUrl: 'https://audio-ssl.itunes.apple.com/bad.m4a', artworkUrl100: 'https://is1-ssl.mzstatic.com/100x100bb.jpg', trackTimeMillis: 219000},
+      {trackName: 'Kaikai Kitan', artistName: 'Eve', previewUrl: 'https://audio-ssl.itunes.apple.com/good.m4a', artworkUrl100: 'https://is1-ssl.mzstatic.com/100x100bb.jpg', trackTimeMillis: 219000}
+    ]});
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+  try {
+    const themesRes = await nativeFetch(`${base}/api/music/themes/40748`);
+    assert.equal(themesRes.status, 200);
+    const themes = await themesRes.json();
+    assert.ok(themes.tracks.length > 0);
+    assert.equal(themes.tracks[0].source, 'itunes');
+    assert.equal(themes.tracks[0].audioUrl, 'https://audio-ssl.itunes.apple.com/good.m4a');
+
+    const radioRes = await nativeFetch(`${base}/api/music/radio`);
+    assert.equal(radioRes.status, 200);
+    const radio = await radioRes.json();
+    assert.ok(radio.tracks.length > 0);
+    assert.equal(radio.tracks[0].source, 'itunes');
+  } finally { global.fetch = nativeFetch; }
+});
+
 test('music search completes with remaining providers when other providers hang', async () => {
   global.fetch = (url, options) => {
     if (url.includes('itunes.apple.com')) return Promise.resolve(json({results: [{

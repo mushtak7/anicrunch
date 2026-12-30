@@ -1446,18 +1446,62 @@ function parseThemeString(raw, type = "OP") {
   };
 }
 
+// AnimeThemes Circuit Breaker (fails fast when api.animethemes.moe returns 503/timeouts)
+let atConsecutiveFailures = 0;
+let atCircuitOpenUntil = 0;
+const AT_CIRCUIT_THRESHOLD = 2;
+const AT_CIRCUIT_COOLDOWN = 60 * 1000; // 60 seconds before re-probing AnimeThemes
+
+function isAnimeThemesCircuitOpen() {
+  if (atConsecutiveFailures < AT_CIRCUIT_THRESHOLD) return false;
+  if (Date.now() > atCircuitOpenUntil) {
+    atConsecutiveFailures = 0;
+    return false;
+  }
+  return true;
+}
+
+function recordAnimeThemesFailure(status = 0) {
+  if (status >= 400 && status < 500 && status !== 429) return;
+  atConsecutiveFailures++;
+  if (atConsecutiveFailures === AT_CIRCUIT_THRESHOLD) {
+    atCircuitOpenUntil = Date.now() + AT_CIRCUIT_COOLDOWN;
+    console.warn(`[AnimeThemes Circuit] Open for ${AT_CIRCUIT_COOLDOWN / 1000}s; falling back to iTunes previews.`);
+  }
+}
+
+function recordAnimeThemesSuccess() {
+  atConsecutiveFailures = 0;
+}
+
+async function fetchAnimeThemes(url, headers) {
+  if (isAnimeThemesCircuitOpen()) return null;
+  try {
+    const res = await fetchUpstream(url, { headers });
+    if (!res.ok) {
+      recordAnimeThemesFailure(res.status);
+      return null;
+    }
+    recordAnimeThemesSuccess();
+    return await res.json();
+  } catch (err) {
+    recordAnimeThemesFailure(0);
+    throw err;
+  }
+}
+
 // 2. AnimeThemes MAL ID -> Slug Resolver
 async function getAnimeThemesSlugByMalId(malId) {
   const cached = getMemCache(musicCache.atSlug, String(malId));
   if (cached) return cached;
+  if (isAnimeThemesCircuitOpen()) return null;
   
   try {
     const url = `https://api.animethemes.moe/resource?filter[site]=MyAnimeList&filter[external_id]=${malId}&include=anime`;
-    const res = await fetchUpstream(url, {
-      headers: { "User-Agent": "AniCrunch/2.0 (Anime Music Player; contact@anicrunch.page)" }
+    const json = await fetchAnimeThemes(url, {
+      "User-Agent": "AniCrunch/2.0 (Anime Music Player; contact@anicrunch.page)"
     });
-    if (!res.ok) return null;
-    const json = await res.json();
+    if (!json) return null;
     const resources = json.resources || [];
     for (const r of resources) {
       if (r.anime && r.anime.length > 0) {
@@ -1504,14 +1548,14 @@ function pickBestVideo(theme) {
 async function getAnimeThemesBySlug(slug) {
   const cached = getMemCache(musicCache.atCatalog, slug);
   if (cached) return cached;
+  if (isAnimeThemesCircuitOpen()) return null;
   
   try {
     const url = `https://api.animethemes.moe/anime/${encodeURIComponent(slug)}?include=animethemes.song.artists,animethemes.animethemeentries.videos.audio,images`;
-    const res = await fetchUpstream(url, {
-      headers: { "User-Agent": "AniCrunch/2.0 (Anime Music Player; contact@anicrunch.page)" }
+    const json = await fetchAnimeThemes(url, {
+      "User-Agent": "AniCrunch/2.0 (Anime Music Player; contact@anicrunch.page)"
     });
-    if (!res.ok) return null;
-    const json = await res.json();
+    if (!json) return null;
     const anime = json.anime;
     if (!anime) return null;
     
@@ -1571,6 +1615,217 @@ async function getAnimeThemesBySlug(slug) {
   return null;
 }
 
+// Bad-version filters shared across iTunes fallback searches
+const ITUNES_BAD_TRACK_RE = /(karaoke|instrumental|cover|piano|tribute|orchestral|remix|live|soundtrack version|music box|lullaby|orgel|8-?bit|ringtone|parody|acoustic cover|lo-?fi)/i;
+const ITUNES_BAD_ARTIST_RE = /(karaoke|music box|lullaby|orgel|tribute|cover|piano|8-?bit|ringtone|backing track|instrumental|soundalike|lo-?fi)/i;
+
+// Curated OP/ED map for iTunes fallback when AnimeThemes is unavailable (e.g. HTTP 503)
+// and Jikan metadata is routed through AniList (which omits OP/ED theme strings).
+const CURATED_ANIME_THEMES = {
+  52991: { name: "Sousou no Frieren", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "Yuusha", artist: "YOASOBI" },
+    { themeType: "ED", themeLabel: "ED1", title: "Anytime Anywhere", artist: "milet" }
+  ]},
+  16498: { name: "Shingeki no Kyojin", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "Guren no Yumiya", artist: "Linked Horizon" },
+    { themeType: "OP", themeLabel: "OP2", title: "Jiyuu no Tsubasa", artist: "Linked Horizon" },
+    { themeType: "ED", themeLabel: "ED1", title: "Utsukushiki Zankoku na Sekai", artist: "Yoko Hikasa" }
+  ]},
+  40748: { name: "Jujutsu Kaisen", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "Kaikai Kitan", artist: "Eve" },
+    { themeType: "OP", themeLabel: "OP2", title: "VIVID VICE", artist: "Who-ya Extended" },
+    { themeType: "ED", themeLabel: "ED1", title: "LOST IN PARADISE", artist: "ALI" }
+  ]},
+  38000: { name: "Kimetsu no Yaiba", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "Gurenge", artist: "LiSA" },
+    { themeType: "ED", themeLabel: "ED1", title: "from the edge", artist: "FictionJunction" }
+  ]},
+  44511: { name: "Chainsaw Man", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "KICK BACK", artist: "Kenshi Yonezu" },
+    { themeType: "ED", themeLabel: "ED1", title: "CHAINSAW BLOOD", artist: "Vaundy" }
+  ]},
+  52299: { name: "Solo Leveling", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "LEveL", artist: "SawanoHiroyuki[nZk]" },
+    { themeType: "ED", themeLabel: "ED1", title: "request", artist: "krage" }
+  ]},
+  22319: { name: "Tokyo Ghoul", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "unravel", artist: "TK from Ling tosite sigure" },
+    { themeType: "ED", themeLabel: "ED1", title: "Seijatachi", artist: "People In The Box" }
+  ]},
+  30276: { name: "One Punch Man", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "THE HERO", artist: "JAM Project" },
+    { themeType: "ED", themeLabel: "ED1", title: "Hoshi yori Saki ni Mitsukete Ageru", artist: "Hiroko Moriguchi" }
+  ]},
+  1535: { name: "Death Note", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "the WORLD", artist: "NIGHTMARE" },
+    { themeType: "ED", themeLabel: "ED1", title: "Alumina", artist: "NIGHTMARE" }
+  ]},
+  5114: { name: "Fullmetal Alchemist: Brotherhood", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "again", artist: "YUI" },
+    { themeType: "OP", themeLabel: "OP4", title: "Period", artist: "CHEMISTRY" },
+    { themeType: "ED", themeLabel: "ED1", title: "Uso", artist: "SID" }
+  ]},
+  9253: { name: "Steins;Gate", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "Hacking to the Gate", artist: "Kanako Ito" },
+    { themeType: "ED", themeLabel: "ED1", title: "Tokitsukasadoru Juuni no Meiyaku", artist: "Yui Sakakibara" }
+  ]},
+  11061: { name: "Hunter x Hunter (2011)", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "departure!", artist: "Masatoshi Ono" },
+    { themeType: "ED", themeLabel: "ED1", title: "Just Awake", artist: "Fear, and Loathing in Las Vegas" }
+  ]},
+  21: { name: "One Piece", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "We Are!", artist: "Hiroshi Kitadani" },
+    { themeType: "ED", themeLabel: "ED1", title: "memories", artist: "Maki Otsuki" }
+  ]},
+  20: { name: "Naruto", themes: [
+    { themeType: "OP", themeLabel: "OP2", title: "Haruka Kanata", artist: "ASIAN KUNG-FU GENERATION" },
+    { themeType: "OP", themeLabel: "OP4", title: "GO!!!", artist: "FLOW" },
+    { themeType: "ED", themeLabel: "ED1", title: "Wind", artist: "Akeboshi" }
+  ]},
+  269: { name: "Bleach", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "Asterisk", artist: "ORANGE RANGE" },
+    { themeType: "OP", themeLabel: "OP2", title: "D-tecnoLife", artist: "UVERworld" },
+    { themeType: "ED", themeLabel: "ED1", title: "Life is Like a Boat", artist: "Rie fu" }
+  ]},
+  31240: { name: "Re:Zero kara Hajimeru Isekai Seikatsu", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "Redo", artist: "Konomi Suzuki" },
+    { themeType: "OP", themeLabel: "OP2", title: "Paradisus-Paradoxum", artist: "MYTH & ROID" },
+    { themeType: "ED", themeLabel: "ED1", title: "STYX HELIX", artist: "MYTH & ROID" }
+  ]},
+  35760: { name: "Darling in the FranXX", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "KISS OF DEATH", artist: "Mika Nakashima" },
+    { themeType: "ED", themeLabel: "ED1", title: "Torikago", artist: "XX:me" }
+  ]},
+  50265: { name: "Spy x Family", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "Mixed Nuts", artist: "Official HIGE DANdism" },
+    { themeType: "ED", themeLabel: "ED1", title: "Comedy", artist: "Gen Hoshino" }
+  ]},
+  47917: { name: "Bocchi the Rock!", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "Seishun Complex", artist: "kessoku band" },
+    { themeType: "ED", themeLabel: "ED1", title: "Distortion!!", artist: "kessoku band" }
+  ]},
+  23273: { name: "Shigatsu wa Kimi no Uso", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "Hikaru Nara", artist: "Goose house" },
+    { themeType: "ED", themeLabel: "ED1", title: "Kirameki", artist: "wacci" }
+  ]},
+  33352: { name: "Violet Evergarden", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "Sincerely", artist: "TRUE" },
+    { themeType: "ED", themeLabel: "ED1", title: "Michishirube", artist: "Minori Chihara" }
+  ]},
+  28851: { name: "Koe no Katachi", themes: [
+    { themeType: "ED", themeLabel: "ED1", title: "Koi wo Shita no wa", artist: "aiko" }
+  ]},
+  9989: { name: "Anohana", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "Aoi Shiori", artist: "Galileo Galilei" },
+    { themeType: "ED", themeLabel: "ED1", title: "secret base", artist: "Ai Kayano" }
+  ]},
+  2167: { name: "Clannad", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "Mag Mell", artist: "eufonius" },
+    { themeType: "ED", themeLabel: "ED1", title: "Dango Daikazoku", artist: "Chata" }
+  ]},
+  6547: { name: "Angel Beats!", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "My Soul, Your Beats!", artist: "Lia" },
+    { themeType: "ED", themeLabel: "ED1", title: "Brave Song", artist: "Aoi Tada" }
+  ]},
+  42310: { name: "Cyberpunk: Edgerunners", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "This Fffire", artist: "Franz Ferdinand" },
+    { themeType: "ED", themeLabel: "ED1", title: "Let You Down", artist: "Dawid Podsiadlo" },
+    { themeType: "ED", themeLabel: "ED2", title: "I Really Want to Stay at Your House", artist: "Rosa Walton" }
+  ]},
+  13601: { name: "Psycho-Pass", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "abnormalize", artist: "Ling tosite sigure" },
+    { themeType: "ED", themeLabel: "ED1", title: "Namae no Nai Kaibutsu", artist: "EGOIST" }
+  ]},
+  43: { name: "Ghost in the Shell", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "Making of Cyborg", artist: "Kenji Kawai" }
+  ]},
+  46102: { name: "Vivy: Fluorite Eye's Song", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "Sing My Pleasure", artist: "Vivy" }
+  ]},
+  1: { name: "Cowboy Bebop", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "Tank!", artist: "Seatbelts" },
+    { themeType: "ED", themeLabel: "ED1", title: "THE REAL FOLK BLUES", artist: "Seatbelts" }
+  ]},
+  30: { name: "Neon Genesis Evangelion", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "A Cruel Angel's Thesis", artist: "Yoko Takahashi" },
+    { themeType: "ED", themeLabel: "ED1", title: "Fly Me to the Moon", artist: "CLAIRE" }
+  ]},
+  1575: { name: "Code Geass", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "COLORS", artist: "FLOW" },
+    { themeType: "ED", themeLabel: "ED1", title: "Yuukyou Seishunka", artist: "ALI PROJECT" }
+  ]},
+  2001: { name: "Tengen Toppa Gurren Lagann", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "Sorairo Days", artist: "Shoko Nakagawa" },
+    { themeType: "ED", themeLabel: "ED1", title: "Underground", artist: "HIGH VOLTAGE" }
+  ]},
+  31964: { name: "Boku no Hero Academia", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "THE DAY", artist: "Porno Graffitti" },
+    { themeType: "OP", themeLabel: "OP2", title: "Peace Sign", artist: "Kenshi Yonezu" },
+    { themeType: "ED", themeLabel: "ED1", title: "HEROES", artist: "Brian the Sun" }
+  ]},
+  20507: { name: "Noragami", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "Goya no Machiawase", artist: "Hello Sleepwalkers" },
+    { themeType: "ED", themeLabel: "ED1", title: "Heart Realize", artist: "Tia" }
+  ]},
+  34572: { name: "Black Clover", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "Haruka Mirai", artist: "Kankaku Piero" },
+    { themeType: "OP", themeLabel: "OP3", title: "Black Rover", artist: "Vickeblanka" },
+    { themeType: "OP", themeLabel: "OP10", title: "Black Catcher", artist: "Vickeblanka" }
+  ]},
+  205: { name: "Samurai Champloo", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "battlecry", artist: "Nujabes" },
+    { themeType: "ED", themeLabel: "ED1", title: "Shiki no Uta", artist: "MINMI" }
+  ]},
+  34798: { name: "Yuru Camp", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "SHINY DAYS", artist: "Asaka" },
+    { themeType: "ED", themeLabel: "ED1", title: "Fuyu Biyori", artist: "Eri Sasaki" }
+  ]},
+  50346: { name: "Yofukashi no Uta", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "Daten", artist: "Creepy Nuts" },
+    { themeType: "ED", themeLabel: "ED1", title: "Yofukashi no Uta", artist: "Creepy Nuts" }
+  ]},
+  11757: { name: "Sword Art Online", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "crossing field", artist: "LiSA" },
+    { themeType: "ED", themeLabel: "ED1", title: "Yume Sekai", artist: "Haruka Tomatsu" }
+  ]},
+  19815: { name: "No Game No Life", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "This game", artist: "Konomi Suzuki" },
+    { themeType: "ED", themeLabel: "ED1", title: "Oracion", artist: "Ai Kayano" }
+  ]},
+  32182: { name: "Mob Psycho 100", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "99", artist: "MOB CHOIR" },
+    { themeType: "ED", themeLabel: "ED1", title: "Refrain Boy", artist: "ALL OFF" }
+  ]},
+  32281: { name: "Kimi no Na wa.", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "Zenzenzense", artist: "RADWIMPS" },
+    { themeType: "ED", themeLabel: "ED1", title: "Sparkle", artist: "RADWIMPS" }
+  ]},
+  52034: { name: "Oshi no Ko", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "Idol", artist: "YOASOBI" },
+    { themeType: "ED", themeLabel: "ED1", title: "Mephisto", artist: "QUEEN BEE" }
+  ]},
+  37999: { name: "Kaguya-sama wa Kokurasetai", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "Love Dramatic", artist: "Masayuki Suzuki" },
+    { themeType: "ED", themeLabel: "ED1", title: "Sentimental Crisis", artist: "halca" }
+  ]},
+  37521: { name: "Vinland Saga", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "MUKANJYO", artist: "Survive Said The Prophet" },
+    { themeType: "ED", themeLabel: "ED1", title: "Torches", artist: "Aimer" }
+  ]},
+  57334: { name: "Dandadan", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "Otonoke", artist: "Creepy Nuts" },
+    { themeType: "ED", themeLabel: "ED1", title: "TAIDADA", artist: "ZUTOMAYO" }
+  ]},
+  20583: { name: "Haikyu!!", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "Imagination", artist: "SPYAIR" },
+    { themeType: "ED", themeLabel: "ED1", title: "Tenchi Gaeshi", artist: "NICO Touches the Walls" }
+  ]},
+  38691: { name: "Dr. Stone", themes: [
+    { themeType: "OP", themeLabel: "OP1", title: "Good Morning World!", artist: "BURNOUT SYNDROMES" },
+    { themeType: "ED", themeLabel: "ED1", title: "LIFE", artist: "Rude-alpha" }
+  ]}
+};
+
 // 4. iTunes Search Fallback
 async function searchItunesTrack(songTitle, artistName = "") {
   const cleanTitle = (songTitle || "").replace(/[^\w\s\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/gi, " ").trim();
@@ -1588,15 +1843,15 @@ async function searchItunesTrack(songTitle, artistName = "") {
     const results = json.results || [];
     
     if (results.length === 0) {
-      setMemCache(musicCache.itunes, cacheKey, null, 86400);
+      setMemCache(musicCache.itunes, cacheKey, null, 3600);
       return null;
     }
     
-    // Penalize bad versions (karaoke, cover, instrumental, etc.)
-    const badRegex = /(karaoke|instrumental|cover|piano|tribute|orchestral|remix|live|soundtrack version)/i;
-    
     let best = null;
     let highestScore = -1;
+    const lowerTitle = cleanTitle.toLowerCase();
+    const lowerArtist = cleanArtist.toLowerCase();
+    const primaryArtistToken = lowerArtist.split(/\s+/).find(t => t.length >= 3) || "";
     
     for (const r of results) {
       if (!r.previewUrl) continue;
@@ -1604,9 +1859,10 @@ async function searchItunesTrack(songTitle, artistName = "") {
       const trackName = (r.trackName || "").toLowerCase();
       const artName = (r.artistName || "").toLowerCase();
       
-      if (badRegex.test(trackName)) score -= 50;
-      if (cleanTitle && trackName.includes(cleanTitle.toLowerCase())) score += 30;
-      if (cleanArtist && artName.includes(cleanArtist.toLowerCase())) score += 40;
+      if (ITUNES_BAD_TRACK_RE.test(trackName) || ITUNES_BAD_ARTIST_RE.test(artName)) score -= 50;
+      if (lowerTitle && trackName.includes(lowerTitle)) score += 30;
+      if (lowerArtist && artName.includes(lowerArtist)) score += 40;
+      else if (primaryArtistToken && artName.includes(primaryArtistToken)) score += 20;
       
       if (score > highestScore) {
         highestScore = score;
@@ -1629,11 +1885,11 @@ async function searchItunesTrack(songTitle, artistName = "") {
       setMemCache(musicCache.itunes, cacheKey, match, 86400);
       return match;
     }
+    setMemCache(musicCache.itunes, cacheKey, null, 3600);
   } catch (err) {
     console.error("iTunes search error:", err.message);
   }
   
-  setMemCache(musicCache.itunes, cacheKey, null, 86400);
   return null;
 }
 
@@ -1870,11 +2126,80 @@ app.get("/api/music/themes/:identifier", async (req, res) => {
       }
     }
 
+    // E. Fallback to iTunes official 30s previews when AnimeThemes is unavailable (e.g. HTTP 503)
+    // and Jikan metadata lacks OP/ED theme strings (e.g. when served via AniList fallback).
+    if (finalTracks.length === 0) {
+      const fallbackArtwork = animeData?.images?.jpg?.large_image_url || animeData?.images?.jpg?.image_url || "/favicon.png";
+      const fallbackAnimeTitle = animeData?.title || atCatalog?.name || (malId && CURATED_ANIME_THEMES[malId]?.name) || "Anime Themes";
+      const curated = malId ? CURATED_ANIME_THEMES[malId] : null;
+
+      if (curated && curated.themes.length > 0) {
+        const resolved = await Promise.allSettled(
+          curated.themes.map(async (entry) => {
+            const match = await searchItunesTrack(entry.title, entry.artist);
+            return match ? { entry, match } : null;
+          })
+        );
+        for (const r of resolved) {
+          if (r.status === "fulfilled" && r.value) {
+            const { entry, match } = r.value;
+            finalTracks.push({
+              key: `itunes:${malId}:${entry.themeLabel}`,
+              malId,
+              animeSlug: atSlug,
+              animeTitle: fallbackAnimeTitle,
+              animeEnglish: animeData?.title_english || "",
+              title: match.title,
+              artist: match.artist,
+              themeType: entry.themeType,
+              themeLabel: entry.themeLabel,
+              episodes: "",
+              audioUrl: match.audioUrl,
+              videoUrl: "",
+              artwork: fallbackArtwork !== "/favicon.png" ? fallbackArtwork : (match.artwork || "/favicon.png"),
+              duration: match.duration,
+              resolution: "30s Preview",
+              isCreditless: false,
+              source: "itunes"
+            });
+          }
+        }
+      }
+
+      if (finalTracks.length === 0) {
+        const searchTerm = (animeData?.title_english || animeData?.title || (isNumeric ? "" : identifier) || "").trim();
+        if (searchTerm && searchTerm !== "Anime Themes") {
+          const itunesMatches = await searchItunesTracks(searchTerm, 6).catch(() => []);
+          itunesMatches.forEach((s, idx) => {
+            finalTracks.push({
+              key: `itunes:${malId || identifier}:T${idx + 1}`,
+              malId: malId || null,
+              animeSlug: atSlug,
+              animeTitle: fallbackAnimeTitle,
+              animeEnglish: animeData?.title_english || "",
+              title: s.title,
+              artist: s.artist,
+              themeType: "OP",
+              themeLabel: `Theme ${idx + 1}`,
+              episodes: "",
+              audioUrl: s.audioUrl,
+              videoUrl: "",
+              artwork: fallbackArtwork !== "/favicon.png" ? fallbackArtwork : (s.artwork || "/favicon.png"),
+              duration: s.duration,
+              resolution: "30s Preview",
+              isCreditless: false,
+              source: "itunes"
+            });
+          });
+        }
+      }
+    }
+
     res.json({
       anime: {
         mal_id: malId,
         slug: atSlug,
-        title: animeData?.title || atCatalog?.name || "Anime Themes",
+        title: animeData?.title || atCatalog?.name || (malId && CURATED_ANIME_THEMES[malId]?.name) || "Anime Themes",
         title_english: animeData?.title_english || "",
         images: animeData?.images || {},
         synopsis: animeData?.synopsis || "",
@@ -1968,9 +2293,8 @@ app.get("/api/music/search", async (req, res) => {
 
   try {
     // 1. AnimeThemes Direct Theme Search (Finds exact OP/ED tracks)
-    const atThemePromise = fetchUpstream(`https://api.animethemes.moe/animetheme?q=${encodeURIComponent(cleanQ)}&include=song.artists,anime.images,animethemeentries.videos.audio&page[size]=12`, { headers: atHeaders })
-      .then(r => r.ok ? r.json() : { animethemes: [] })
-      .then(j => (j.animethemes || []).map(at => {
+    const atThemePromise = fetchAnimeThemes(`https://api.animethemes.moe/animetheme?q=${encodeURIComponent(cleanQ)}&include=song.artists,anime.images,animethemeentries.videos.audio&page[size]=12`, atHeaders)
+      .then(j => (j?.animethemes || []).map(at => {
         const bestEntry = at.animethemeentries?.[0];
         const bestVideo = bestEntry?.videos?.[0];
         const art = at.anime?.images?.find(i => i.facet === 'Large Cover' || i.facet === 'Small Cover') || at.anime?.images?.[0];
@@ -1992,9 +2316,8 @@ app.get("/api/music/search", async (req, res) => {
       .catch(() => []);
 
     // 2. AnimeThemes Direct Anime Search
-    const atAnimePromise = fetchUpstream(`https://api.animethemes.moe/anime?q=${encodeURIComponent(cleanQ)}&include=images,resources&fields[anime]=id,name,slug,year,season&page[size]=10`, { headers: atHeaders })
-      .then(r => r.ok ? r.json() : { anime: [] })
-      .then(j => (j.anime || []).map(a => {
+    const atAnimePromise = fetchAnimeThemes(`https://api.animethemes.moe/anime?q=${encodeURIComponent(cleanQ)}&include=images,resources&fields[anime]=id,name,slug,year,season&page[size]=10`, atHeaders)
+      .then(j => (j?.anime || []).map(a => {
         const art = a.images?.find(i => i.facet === 'Large Cover' || i.facet === 'Small Cover') || a.images?.[0];
         const malRes = (a.resources || []).find(r => r.site === 'MyAnimeList');
         return {
@@ -2071,13 +2394,15 @@ app.get("/api/music/search", async (req, res) => {
 async function searchItunesTracks(query, limit = 6) {
   if (!query || !query.trim()) return [];
   try {
+    const fetchLimit = Math.min(Math.max(limit * 2, 10), 25);
     const term = encodeURIComponent(query.trim());
-    const res = await fetchUpstream(`https://itunes.apple.com/search?term=${term}&media=music&entity=song&limit=${limit}`);
+    const res = await fetchUpstream(`https://itunes.apple.com/search?term=${term}&media=music&entity=song&limit=${fetchLimit}`);
     if (!res.ok) return [];
     const json = await res.json();
     const results = json.results || [];
     return results
-      .filter(r => r.previewUrl)
+      .filter(r => r.previewUrl && !ITUNES_BAD_TRACK_RE.test(r.trackName || "") && !ITUNES_BAD_ARTIST_RE.test(r.artistName || ""))
+      .slice(0, limit)
       .map(r => ({
         title: r.trackName,
         artist: r.artistName,
@@ -2101,7 +2426,7 @@ async function searchItunesTracks(query, limit = 6) {
 app.get("/api/music/radio", async (req, res) => {
   try {
     // Check in-memory radio pool
-    if (musicCache.radioPool && musicCache.radioExpires > Date.now()) {
+    if (musicCache.radioPool && musicCache.radioPool.length > 0 && musicCache.radioExpires > Date.now()) {
       return res.json({ tracks: musicCache.radioPool });
     }
     
@@ -2148,11 +2473,54 @@ app.get("/api/music/radio", async (req, res) => {
         radioTracks.push(...r.value);
       }
     }
+
+    // Fallback to curated iTunes 30s previews when AnimeThemes returns no tracks (e.g. HTTP 503)
+    if (radioTracks.length === 0) {
+      const poolEntries = Object.entries(CURATED_ANIME_THEMES)
+        .filter(([, meta]) => meta.themes && meta.themes.length > 0)
+        .sort(() => 0.5 - Math.random())
+        .slice(0, 10)
+        .map(([id, meta]) => {
+          const picked = meta.themes[Math.floor(Math.random() * meta.themes.length)];
+          return { malId: Number(id), animeTitle: meta.name, entry: picked };
+        });
+
+      const itunesResults = await Promise.allSettled(
+        poolEntries.map(async ({ malId, animeTitle, entry }) => {
+          const match = await searchItunesTrack(entry.title, entry.artist);
+          if (!match) return null;
+          return {
+            key: `itunes:radio:${malId}:${entry.themeLabel}`,
+            malId,
+            animeTitle,
+            title: match.title,
+            artist: match.artist,
+            themeType: entry.themeType,
+            themeLabel: entry.themeLabel,
+            audioUrl: match.audioUrl,
+            videoUrl: "",
+            artwork: match.artwork || "/favicon.png",
+            duration: match.duration,
+            resolution: "30s Preview",
+            isCreditless: false,
+            source: "itunes"
+          };
+        })
+      );
+
+      for (const r of itunesResults) {
+        if (r.status === "fulfilled" && r.value) {
+          radioTracks.push(r.value);
+        }
+      }
+    }
     
-    // Shuffle the final radio queue
+    // Shuffle the final radio queue and only cache non-empty results
     const shuffled = radioTracks.sort(() => 0.5 - Math.random());
-    musicCache.radioPool = shuffled;
-    musicCache.radioExpires = Date.now() + 15 * 60 * 1000; // 15 mins
+    if (shuffled.length > 0) {
+      musicCache.radioPool = shuffled;
+      musicCache.radioExpires = Date.now() + 15 * 60 * 1000; // 15 mins
+    }
     
     res.json({ tracks: shuffled });
   } catch (err) {
